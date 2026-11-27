@@ -970,10 +970,14 @@ static Env* puf_vec_create(int, Dict*, obs_t*, float*, float*, float*) {
     return NULL;
 }
 #endif
+#ifndef PUF_GPU_ACTION_MASK
+static void puf_bind_action_mask(unsigned char*) {}
+#endif
 
 static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
     if (PUF_BACKEND == PUF_GPU) {
         assert(vec->buffers == 1 && "GPU env: num_buffers must be 1");
+        puf_bind_action_mask(p->env.action_mask.data);
         vec->envs = puf_vec_create(vec->total_agents, ek,
             p->env.obs.data, p->env.actions.data,
             p->env.rewards.data, p->env.terminals.data);
@@ -1045,7 +1049,9 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         for (int e = 0; e < env_count; e++) {
             Env* eptr = &vec->envs[env_start + e];
             for (int s = 0; s < eptr->num_agents; s++) {
-                int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
+                int raw_pol = eptr->agents[s].policy;
+                int policy = e < frozen_start ? 0
+                    : (raw_pol > 0 ? 1 + ((e - frozen_start) % (vec->num_policies - 1)) : 0);
                 assert(policy >= 0 && policy < vec->num_policies);
                 counts[policy]++;
             }
@@ -1070,7 +1076,9 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             Env* eptr = &vec->envs[env_start + e];
             int tag = 0;
             for (int s = 0; s < eptr->num_agents; s++) {
-                int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
+                int raw_pol = eptr->agents[s].policy;
+                int policy = e < frozen_start ? 0
+                    : (raw_pol > 0 ? 1 + ((e - frozen_start) % (vec->num_policies - 1)) : 0);
                 if (policy > tag) {
                     tag = policy;
                 }
@@ -3027,6 +3035,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     PuffeRL* pufferl = create_pufferl(ini, ctx);
+    // Warm start: base.load_model_path (a .bin or "latest") seeds the trainable
+    // policy. Optimizer state, LR schedule and env curricula start fresh.
+    char resume_buf[4096];
+    const char* resume = puf_checkpoint_path_key(ini, "load_model_path",
+        resume_buf, sizeof(resume_buf));
+    if (resume) {
+        printf("Resuming policy weights from %s\n", resume);
+        pufferl_load_policy(pufferl, 0, resume);
+    }
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
@@ -3045,11 +3062,35 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         long current_step = pufferl->global_step * pufferl->hypers.world_size;
 
         selfplay_add_checkpoint(&selfplay, initial_checkpoint);
+        char enemy_buf[4096];
+        const char* enemy_seed = puf_checkpoint_path_key(ini,
+            "load_enemy_model_path", enemy_buf, sizeof(enemy_buf));
+        char seed_paths[SELFPLAY_MAX_HIST][SELFPLAY_PATH_MAX];
+        int n_seeds = 0;
+        if (enemy_seed) {
+            char list_copy[4096];
+            snprintf(list_copy, sizeof(list_copy), "%s", enemy_seed);
+            char* saveptr = NULL;
+            for (char* tok = strtok_r(list_copy, ",", &saveptr);
+                    tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
+                while (*tok == ' ') tok++;
+                if (!*tok) continue;
+                printf("Seeding selfplay opponent pool with %s\n", tok);
+                selfplay_add_checkpoint(&selfplay, tok);
+                if (n_seeds < SELFPLAY_MAX_HIST) {
+                    snprintf(seed_paths[n_seeds++], SELFPLAY_PATH_MAX, "%s", tok);
+                }
+            }
+        }
         for (int s = 0; s < selfplay.num_hist; s++) {
             SelfplayHist* hist = &selfplay.hist[s];
             hist->policy_idx = s + 1;
-            pufferl_load_policy(pufferl, hist->policy_idx, selfplay_sample(&selfplay));
-            hist->opp_started_step = current_step;
+            const char* first_opp = (s < n_seeds)
+                ? seed_paths[s] : selfplay_sample(&selfplay);
+            pufferl_load_policy(pufferl, hist->policy_idx, first_opp);
+            long stagger = (selfplay.num_hist > 1 && selfplay.opp_timeout_steps > 0)
+                ? (s * selfplay.opp_timeout_steps) / selfplay.num_hist : 0;
+            hist->opp_started_step = current_step - stagger;
         }
     }
 

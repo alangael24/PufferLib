@@ -1,0 +1,5 @@
+{"hand": {"0": "giant", "1": "fireball", "2": "skeletons", "3": "musketeer", "4": "empty",
+          "5": "minions", "6": "empty", "8": "arrows", "9": "musketeer", "10": "archers",
+          "12": "archers", "13": "valkyrie", "14": "fireball", "16": "arrows"},
+ "next": {"0": "minions", "1": "arrows", "2": "archers", "3": "valkyrie", "4": "skeletons",
+          "5": "fireball", "6": "musketeer"}}

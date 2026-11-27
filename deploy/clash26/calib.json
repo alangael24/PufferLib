@@ -1,0 +1,25 @@
+{
+  "calibrated": true,
+  "arena_left": 0.0211,
+  "arena_right": 0.9756,
+  "arena_top": 0.1214,
+  "arena_bottom": 0.7406,
+  "hand_x": [
+    0.3111,
+    0.5,
+    0.6844,
+    0.8733
+  ],
+  "hand_y": 0.9,
+  "next_xy": [
+    0.0933,
+    0.965
+  ],
+  "elixir_left": 0.2944,
+  "elixir_right": 0.9611,
+  "elixir_y": 0.984,
+  "play_mode": "tap",
+  "tap_delay_ms": 90,
+  "swipe_ms": 220,
+  "_note": "Measured on MuMu 900x2000 DPI 300, Training Camp, 2026-11-26"
+}

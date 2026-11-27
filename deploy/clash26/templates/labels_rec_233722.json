@@ -1,0 +1,8 @@
+{
+  "hand": {"0": "mini_pekka", "1": "goblin_hut", "2": "valkyrie", "3": "bomber", "4": "bomber",
+           "5": "empty", "6": "spear_goblins", "7": "arrows", "8": "goblin_cage", "9": "skip",
+           "10": "skeletons", "11": "skip", "12": "spear_goblins", "13": "skip", "14": "skip",
+           "15": "valkyrie", "16": "goblin_cage"},
+  "next": {"0": "spear_goblins", "1": "arrows", "2": "goblin_cage", "3": "goblin_cage", "4": "skeletons",
+           "5": "bomber", "6": "mini_pekka", "7": "valkyrie", "8": "goblin_hut"}
+}

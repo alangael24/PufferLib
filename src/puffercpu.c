@@ -543,6 +543,7 @@ typedef struct PufferNet {
     float* log_std;
     int is_continuous;
     int num_actions;
+    int hard;
     Multidiscrete* multidiscrete;
 } PufferNet;
 
@@ -590,7 +591,7 @@ void forward_puffernet(PufferNet* net, float* observations, float* actions,
     if (net->is_continuous) {
         _gaussian_mean(net->decoder->output, actions, net->num_agents, net->num_actions);
     } else {
-        multidiscrete(net->multidiscrete, net->decoder->output, actions, 0, mask);
+        multidiscrete(net->multidiscrete, net->decoder->output, actions, net->hard, mask);
     }
 }
 
@@ -709,6 +710,7 @@ int main(int argc, char** argv) {
     }
     Ini ini = {0};
     int headless = 0;
+    int argmax = 0;
     const char* cli_path = NULL;
     int cli_latest = 0;
 
@@ -717,6 +719,10 @@ int main(int argc, char** argv) {
     for (int i = argi; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--argmax") == 0 || strcmp(argv[i], "--hard") == 0) {
+            argmax = 1;
             continue;
         }
         if (strcmp(argv[i], "latest") == 0) {
@@ -842,6 +848,7 @@ int main(int argc, char** argv) {
     if (have_net) {
         net = make_puffernet(weights, env.num_agents, OBS_SIZE,
             hidden_size, num_layers, act_sizes, num_actions);
+        net->hard = argmax;
     }
 #endif
 
