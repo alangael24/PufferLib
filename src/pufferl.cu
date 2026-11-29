@@ -634,6 +634,66 @@ __global__ void sample_logits(
             env_actions[aidx] = stored;
         }
     } else {
+#ifdef PUFFER_CLASH26
+        int mask_base = idx * mask_stride;
+        float cache[PPO_MAX_HEAD_A];
+        // Head 0: card choice (0=WAIT, 1..4=hand slot 0..3, A0-1=champion ability)
+        int A0 = act_sizes[0];
+        float lse0 = ppo_discrete_logsumexp(
+            logits, logits_base, 0, A0, action_mask, mask_base, cache);
+        float r0 = curand_uniform(&state);
+        float cs0 = 0.0f;
+        int card_act = A0 - 1;
+        for (int a = 0; a < A0; a++) {
+            cs0 += expf(cache[a] - lse0);
+            if (r0 < cs0) {
+                card_act = a;
+                break;
+            }
+        }
+        if (card_act == A0 - 1) {
+            for (int a = A0 - 1; a >= 0; a--) {
+                if (to_float(action_mask[mask_base + a]) != 0.0f) {
+                    card_act = a;
+                    break;
+                }
+            }
+        }
+        actions[idx * num_atns] = (float)card_act;
+        env_actions[idx * num_atns] = (float)card_act;
+        total_log_prob += cache[card_act] - lse0;
+
+        // Head 1: exact 1x1 tile (0..575) conditioned on chosen hand slot!
+        int tile_act = 0;
+        if (card_act > 0 && card_act < A0 - 1) {
+            int s = card_act - 1;
+            int bit = 1 << s;
+            int A1 = act_sizes[1];
+            float lse1 = clash26_tile_logsumexp(
+                logits, logits_base, s, A1, A0, action_mask, mask_base, cache);
+            float r1 = curand_uniform(&state);
+            float cs1 = 0.0f;
+            tile_act = A1 - 1;
+            for (int a = 0; a < A1; a++) {
+                cs1 += expf(cache[a] - lse1);
+                if (r1 < cs1) {
+                    tile_act = a;
+                    break;
+                }
+            }
+            if (tile_act == A1 - 1) {
+                for (int a = A1 - 1; a >= 0; a--) {
+                    if (((int)(to_float(action_mask[mask_base + A0 + a]) + 0.5f) & bit) != 0) {
+                        tile_act = a;
+                        break;
+                    }
+                }
+            }
+            total_log_prob += cache[tile_act] - lse1;
+        }
+        actions[idx * num_atns + 1] = (float)tile_act;
+        env_actions[idx * num_atns + 1] = (float)tile_act;
+#else
         int logits_offset = 0;
         int mask_base = idx * mask_stride;
         for (int h = 0; h < num_atns; h++) {
@@ -696,6 +756,7 @@ __global__ void sample_logits(
 #endif
             logits_offset += A;
         }
+#endif
     }
 
     logprobs[idx] = from_float(total_log_prob);
@@ -1412,34 +1473,36 @@ static Float slice_rows(Float p, int off, int n) {
     return out;
 }
 
-// Transpose (A, B, C) → (B, A, C). Sequential, coalesced on dest rows.
+// Transpose (A, B, C) → (B, A, C). 64-bit grid-stride loop (safe for large obs like 18x32!).
 // Two types: actions are float32 (large discrete IDs); everything else is Prec.
 __global__ void transpose_102(precision_t* dst, const precision_t* src,
         int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
+    int64_t total = (int64_t)A * B * C;
+    int64_t bc = (int64_t)B * C;
+    int64_t ac = (int64_t)A * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            idx < total; idx += (int64_t)blockDim.x * gridDim.x) {
+        int64_t a = idx / bc;
+        int64_t rem = idx % bc;
+        int64_t b = rem / C;
+        int64_t c = rem % C;
+        dst[b * ac + a * C + c] = src[idx];
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
 }
 
 #if !defined(PRECISION_FLOAT)
 __global__ void transpose_102(float* dst, const float* src, int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
+    int64_t total = (int64_t)A * B * C;
+    int64_t bc = (int64_t)B * C;
+    int64_t ac = (int64_t)A * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            idx < total; idx += (int64_t)blockDim.x * gridDim.x) {
+        int64_t a = idx / bc;
+        int64_t rem = idx % bc;
+        int64_t b = rem / C;
+        int64_t c = rem % C;
+        dst[b * ac + a * C + c] = src[idx];
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
 }
 #endif
 
@@ -1477,19 +1540,23 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
     int mask_c = src.action_mask.shape[2];
-    transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
+    auto t102_grid = [](int64_t n) -> int {
+        int64_t g = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        return (int)(g > 65535 ? 65535 : (g < 1 ? 1 : g));
+    };
+    transpose_102<<<t102_grid((int64_t)T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
         rollouts->observations.data, src.observations.data, T, B, obs_size);
-    transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
         rollouts->actions.data, src.actions.data, T, B, num_atns);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->logprobs.data, src.logprobs.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->rewards.data, src.rewards.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->terminals.data, src.terminals.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->values.data, src.values.data, T, B, 1);
-    transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<t102_grid((int64_t)T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
         rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
 
     clamp_precision_kernel<<<grid_size(
@@ -1532,6 +1599,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         if (dw_train->continuous) {
             p_logstd = dw_train->logstd;
         }
+#ifdef PUFFER_CLASH26
+        // Before the forward: the train pointer computes only the chosen card's tiles, and
+        // the backward uses the same actions.
+        clash26_set_train_actions(pufferl->train_activs.decoder, graph.mb_actions.data);
+#endif
         Prec dec = arch_forward_train(&primary->arch, primary->weights,
             pufferl->train_activs, graph.mb_obs, graph.mb_state,
             graph.mb_terminals, dest_off, graph, p_logstd,
@@ -2533,6 +2605,7 @@ typedef struct {
     unsigned int rng;
     char (*pool)[SELFPLAY_PATH_MAX];
     int pool_size;
+    int freeze_pool;    // 1: opponents only from load_enemy_model_path (exploiter training)
     SelfplayHist hist[SELFPLAY_MAX_HIST];
 } Selfplay;
 
@@ -3061,10 +3134,17 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         selfplay.rng = puf_ini_get(ini, "selfplay", "seed") + pufferl->hypers.rank;
         long current_step = pufferl->global_step * pufferl->hypers.world_size;
 
-        selfplay_add_checkpoint(&selfplay, initial_checkpoint);
         char enemy_buf[4096];
         const char* enemy_seed = puf_checkpoint_path_key(ini,
             "load_enemy_model_path", enemy_buf, sizeof(enemy_buf));
+        // selfplay.freeze_pool = 1: the pool is only the seeded opponents, and the trainable
+        // policy's own checkpoints never join it. An exploiter then trains only against the
+        // frozen agent(s) it is meant to beat, not against its own past selves.
+        DictItem* fp = dict_find(puf_ini_section(ini, "selfplay", 0), "freeze_pool");
+        selfplay.freeze_pool = (fp && fp->value != 0.0 && enemy_seed) ? 1 : 0;
+        if (!selfplay.freeze_pool) {
+            selfplay_add_checkpoint(&selfplay, initial_checkpoint);
+        }
         char seed_paths[SELFPLAY_MAX_HIST][SELFPLAY_PATH_MAX];
         int n_seeds = 0;
         if (enemy_seed) {
@@ -3158,7 +3238,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                     "%s", saved_checkpoint);
             }
         }
-        if (use_selfplay && saved_checkpoint[0]) {
+        if (use_selfplay && saved_checkpoint[0] && !selfplay.freeze_pool) {
             selfplay_add_checkpoint(&selfplay, saved_checkpoint);
         }
 

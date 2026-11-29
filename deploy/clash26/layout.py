@@ -2,8 +2,10 @@
 
 Sim conventions (ocean/clash26/clash26.h), from our side (owner 0):
     arena 18 x 32 tiles, ego y = 0 is OUR back line (bottom of the screen),
-    policy grid 9 x 16 cells of 2 x 2 tiles, cell = gy * 9 + gx,
-    action 0 = wait, action 1 + slot * 144 + cell = play hand slot `slot` on `cell`,
+    policy grid GRID_X x GRID_Y cells, cell = gy * GRID_X + gx: 9 x 16 cells of 2 x 2 tiles
+    up to v3, 18 x 32 cells of 1 tile from v4 (set_grid() picks the checkpoint's grid),
+    action 0 = wait, action 1 + slot * GRID_CELLS + cell = play hand slot `slot` on `cell`
+    (v4 trains two heads, card then tile; the deploy keeps this flat index for both),
     hand slot i = i-th card from the left (a played slot is refilled in place).
 
 All calibration values are fractions of the screen size, so they hold at any
@@ -17,10 +19,26 @@ import sys
 import numpy as np
 
 ARENA_W, ARENA_H = 18.0, 32.0
-GRID_X, GRID_Y = 9, 16
+GRID_X, GRID_Y = 9, 16             # v3 default; set_grid(18, 32) for v4 checkpoints
 GRID_CELLS = GRID_X * GRID_Y
 HAND_N = 4
 NUM_ACTIONS = 1 + HAND_N * GRID_CELLS
+GRIDS = {"v3": (9, 16), "v4": (18, 32)}
+
+
+def set_grid(gx, gy):
+    """Switch every deploy module to a GRID_X x GRID_Y action/observation grid. Call it
+    once, before building observations (load_policy() result has .grid). Modules read
+    these as layout.GRID_X etc. at call time, so the change reaches all of them."""
+    global GRID_X, GRID_Y, GRID_CELLS, NUM_ACTIONS
+    GRID_X, GRID_Y = int(gx), int(gy)
+    GRID_CELLS = GRID_X * GRID_Y
+    NUM_ACTIONS = 1 + HAND_N * GRID_CELLS
+
+
+def fine_grid():
+    """True for the 1-tile grid (v4), whose sim legality has no half-tile river slack."""
+    return GRID_X == 18
 RIVER_Y0, RIVER_Y1 = 15.0, 17.0
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,13 +113,28 @@ def decode_action(action):
     return a // GRID_CELLS, a % GRID_CELLS
 
 
+# The game ignores touches in the lowest ~0.87 tile of our half (next to the bottom fence):
+# calib_probe.py, 2026-11-28, rejected taps at ego y <= 0.85 and accepted them from 0.9,
+# while the grass checkerboard and the river confirm the calibration itself (tile size and
+# edges within ~2 px). So a play on the bottom row (1-tile grid, centre y = 0.5) is tapped
+# at y = TAP_MIN_EGO_Y instead: still inside that row, so the troop lands on the same tile.
+TAP_MIN_EGO_Y = 0.95
+
+
+def cell_tap_px(cell, w, h, c):
+    """Where to tap to play on `cell`: its centre, raised into the touchable part of the
+    bottom row when needed."""
+    ex, ey = cell_to_ego(cell)
+    return ego_to_px(ex, max(ey, TAP_MIN_EGO_Y), w, h, c)
+
+
 def action_to_swipe(action, w, h, c):
     """Action -> ((x1, y1), (x2, y2)) drag from the hand card to the cell, or None."""
     d = decode_action(action)
     if d is None:
         return None
     slot, cell = d
-    return hand_px(slot, w, h, c), cell_to_px(cell, w, h, c)
+    return hand_px(slot, w, h, c), cell_tap_px(cell, w, h, c)
 
 
 def draw_overlay(img, c, mask=None, action=None, label=None):
@@ -169,7 +202,7 @@ def _selftest():
         assert abs(bx - ex) < 1e-6 and abs(by - ey) < 1e-6, cell
     assert decode_action(0) is None
     assert decode_action(1) == (0, 0)
-    assert decode_action(NUM_ACTIONS - 1) == (3, 143)
+    assert decode_action(NUM_ACTIONS - 1) == (3, GRID_CELLS - 1)
     # Cell 0 = our back-left corner: left edge, bottom of the arena.
     x, y = cell_to_px(0, w, h, c)
     assert x < w * 0.2 and y > h * 0.7, (x, y)

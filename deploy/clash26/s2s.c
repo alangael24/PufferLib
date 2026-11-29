@@ -4,11 +4,19 @@
 // deploy pipeline builds from perceivable state.
 #include "clash26.h"
 
+// Builds against either sim version. v3 and earlier: one flat action head (NUM_ATNS 1) and
+// a NUM_ACTIONS-byte mask. v4: two heads (card 0..4, tile 0..GRID_CELLS-1) and a packed
+// MASK_SIZE-byte mask (slot flags + one 4-bit slot bitmask per tile). The Python side always
+// sees the flat layout: action 0 = wait, 1 + slot * GRID_CELLS + cell, and a flat mask.
+#ifndef MASK_SIZE
+#define MASK_SIZE NUM_ACTIONS
+#endif
+
 typedef struct {
     Env env;
     obs_t obs[OBS_SIZE];
-    unsigned char mask[NUM_ACTIONS];
-    float act, rew, term;
+    unsigned char mask[MASK_SIZE];
+    float act[NUM_ATNS], rew, term;
     Dict kw;
     int opp_deck[DECK_N];   // custom opponent deck (card ids), used when has_opp_deck
     int has_opp_deck;
@@ -51,7 +59,7 @@ S2S* s2s_new(unsigned int seed, int p0_deck, int p1_deck, int bot_policy) {
     s->env.rng = seed;
     puf_init(&s->env, &s->kw);
     s->env.agents[0].observations = s->obs;
-    s->env.agents[0].actions = &s->act;
+    s->env.agents[0].actions = s->act;
     s->env.agents[0].rewards = &s->rew;
     s->env.agents[0].terminals = &s->term;
     s->env.agents[0].action_mask = s->mask;
@@ -61,7 +69,13 @@ S2S* s2s_new(unsigned int seed, int p0_deck, int p1_deck, int bot_policy) {
 
 // Returns 1 when the step ended a match (the env has already reset for the next one).
 int s2s_step(S2S* s, int action) {
-    s->act = (float)action;
+#if NUM_ATNS == 2
+    int ok = action > 0 && action < NUM_ACTIONS;
+    s->act[0] = ok ? (float)(1 + (action - 1) / GRID_CELLS) : 0.0f;
+    s->act[1] = ok ? (float)((action - 1) % GRID_CELLS) : 0.0f;
+#else
+    s->act[0] = (float)action;
+#endif
     puf_step(&s->env);
     if (s->term > 0.5f) {
         apply_opp_deck(s);
@@ -69,11 +83,36 @@ int s2s_step(S2S* s, int action) {
     return s->term > 0.5f;
 }
 
+// Sim mask -> flat NUM_ACTIONS mask (identity before v4).
+static void flat_mask(const unsigned char* m, unsigned char* out) {
+#if NUM_ATNS == 2
+    out[0] = m[0];
+    for (int sl = 0; sl < HAND_N; sl++) {
+        unsigned char bit = (unsigned char)(1u << sl);
+        for (int c = 0; c < GRID_CELLS; c++) {
+            out[1 + sl * GRID_CELLS + c] = (m[1 + sl] && (m[CARD_ACT_N + c] & bit)) ? 1 : 0;
+        }
+    }
+#else
+    memcpy(out, m, NUM_ACTIONS);
+#endif
+}
+
 void s2s_obs(S2S* s, float* obs, unsigned char* mask) {
     for (int i = 0; i < OBS_SIZE; i++) {
         obs[i] = (float)s->obs[i];
     }
-    memcpy(mask, s->mask, NUM_ACTIONS);
+    flat_mask(s->mask, mask);
+}
+
+// [OBS_SIZE, NUM_ACTIONS, GRID_X, GRID_Y, NUM_ATNS]: lets s2s.py check it loaded the
+// library built for the checkpoint's grid.
+void s2s_dims(int* out) {
+    out[0] = OBS_SIZE;
+    out[1] = NUM_ACTIONS;
+    out[2] = GRID_X;
+    out[3] = GRID_Y;
+    out[4] = NUM_ATNS;
 }
 
 // What the deploy pipeline can perceive, in obs.py's state order:

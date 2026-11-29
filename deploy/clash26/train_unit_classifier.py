@@ -319,7 +319,6 @@ def main():
 
     t0 = time.time()
     best_tr_acc = -1.0
-    best_state = None
     best_per_cls = None
     for ep in range(1, args.epochs + 1):
         model.train()
@@ -339,7 +338,6 @@ def main():
                   f"val frame_acc={100*f_acc:5.1f}%  val track_acc={100*tr_acc:5.1f}% ({time.time()-t0:.1f}s)")
             if tr_acc >= best_tr_acc:
                 best_tr_acc = tr_acc
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_per_cls = per_cls
 
     print(f"\n=== Best Validation Track Accuracy: {100*best_tr_acc:.1f}% ({len(val_tr)} held-out tracks) ===")

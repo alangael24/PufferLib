@@ -96,6 +96,21 @@ def _build_card_class_map() -> Dict[str, str]:
             out[name] = "targets_buildings"
         else:
             out[name] = "ground"
+    # The 109-card sim (v4.4+) names every troop the enemy CNN can output (Battle Ram,
+    # Hog Rider, ...); the 45-card specs above take precedence where both have a card.
+    from obs import CARD_IDS_V44
+    v44_path = os.path.join(HERE, "specs_v46.json")
+    if os.path.exists(v44_path):
+        v44_names = {}
+        for name, cid in CARD_IDS_V44.items():
+            v44_names.setdefault(cid, name)
+        for c in json.load(open(v44_path))["cards"]:
+            name = v44_names.get(c["id"])
+            if not name or name in out or c["flags"] & F_SPELL:
+                continue
+            fl = c["flags"]
+            out[name] = ("building" if fl & F_BUILDING else "air" if fl & F_AIR
+                         else "targets_buildings" if fl & F_TGT_BLDG else "ground")
     # Common non-sim Training Camp & Arena 1-5 cards seen in recordings
     out.setdefault("bomber", "ground")
     out.setdefault("spear_goblins", "ground")
@@ -1421,6 +1436,8 @@ class _Track:
     start_x: float = 0.0
     start_y: float = 0.0
     ever_badged: bool = False       # True if ever matched by a real badge or clock
+    last_badge_t: float = -1e9      # timestamp of the last badge / clock match
+    from_play: bool = False         # ally track born where one of our plays landed
     bar_lens: deque = field(default_factory=lambda: deque(maxlen=12))
     seen_bar_count: int = 0
     clock_frames: int = 0
@@ -1481,6 +1498,7 @@ class _Track:
         self.source = det.source
         if det.source in ("badge", "clock"):
             self.ever_badged = True
+            self.last_badge_t = t
         self.bbox_px = det.bbox_px
         self.age += 1
         self.hits += 1
@@ -1672,10 +1690,107 @@ class UnitTracker:
         self.max_match_dist = max_match_dist
         self._next_id = 1
         self.tracks: List[_Track] = []
+        self.ally_plays: List[Tuple[float, float, float]] = []
+        self._play_budget: dict = {}     # play -> units it can still give to new tracks
+        self._lost_legit: dict = {}      # track id -> our dropped track, for revival
 
     def reset(self):
         self._next_id = 1
         self.tracks.clear()
+        self._play_budget = {}
+        self._lost_legit = {}
+
+    # Foreground blobs (no level badge) are taken as ally troops, because only undamaged
+    # allies show no badge. But an enemy's red badge also disappears under spell effects, a
+    # spinning Valkyrie or overlapping sprites, and its body then shows up as a "new ally"
+    # right where it was: Training Camp, 2026-11-28, five Barbarians turned into allies
+    # in front of our tower and the policy waited instead of defending.
+    HIDDEN_ENEMY_GATE = 1.0        # tiles, plus HIDDEN_ENEMY_SPEED x seconds since last seen
+    HIDDEN_ENEMY_SPEED = 1.6       # tiles / s (Barbarians, Knights, Mini PEKKA ~1.5)
+    HIDDEN_ENEMY_SEC = 1.05        # same as the dormant re-ID window
+    HIDDEN_ENEMY_MAX_SEC = 4.0     # a hidden enemy lives on foreground blobs at most this long
+                                   # after its last badge (long fights under a Valkyrie spin)
+    PLAY_WINDOW = 3.5              # s: our troops appear this soon after a play (AllyCards)
+    PLAY_RADIUS = 2.5              # tiles around the played cell
+    LEGIT_REBIRTH_SEC = 3.0        # a lost troop of ours can be picked up again this long
+    REVIVE_GATE = 0.8              # tiles, plus REVIVE_SPEED x seconds lost
+    FRESH_PLAY_RADIUS = 2.2        # tiles: a blob this close to a landing play is the new troop
+    FRESH_PLAY_AGE = (0.4, 2.6)    # s after the play (deploy takes ~1 s)
+    REVIVE_SPEED = 1.5
+
+    def _reclaim_hidden_enemies(self, dets: List[_RawDet], t: float) -> int:
+        """Give foreground "ally" detections back to a badged enemy that just lost its badge.
+
+        An enemy track counts as hidden when it was badged, was seen within HIDDEN_ENEMY_SEC
+        and has no enemy detection near its predicted position in this frame. A foreground
+        detection within reach of a hidden enemy becomes an enemy detection, unless one of
+        our badged units is closer (then it can be our own troop, e.g. Skeletons dropped on
+        the attackers). Returns how many detections were reassigned."""
+        enemy_now = [(d.ex, d.ey) for d in dets if d.owner == "enemy"]
+        hidden = []
+        for tr in self.tracks:
+            if tr.owner != "enemy" or not tr.ever_badged:
+                continue
+            gap = t - tr.last_seen_t
+            if gap > self.HIDDEN_ENEMY_SEC or t - tr.last_badge_t > self.HIDDEN_ENEMY_MAX_SEC:
+                continue
+            dt = min(0.6, max(0.0, gap))
+            px, py = tr.x + tr.vx * dt * 0.5, tr.y + tr.vy * dt * 0.5
+            if any(math.hypot(px - x, py - y) < 1.0 for x, y in enemy_now):
+                continue        # its badge is visible this frame
+            hidden.append((px, py, self.HIDDEN_ENEMY_GATE + self.HIDDEN_ENEMY_SPEED * gap))
+        if not hidden:
+            return 0
+        # Known allies: badged ones, and badge-less troops born from one of our plays (so a
+        # dead enemy's track cannot ride on our own undamaged troop standing where it died).
+        allies = [(tr.x, tr.y) for tr in self.tracks if tr.owner == "ally"
+                  and (tr.ever_badged or tr.from_play) and t - tr.last_seen_t <= 0.5]
+        allies += [(d.ex, d.ey) for d in dets if d.owner == "ally" and d.source != "foreground"]
+        n = 0
+        for d in dets:
+            if d.source != "foreground" or d.owner != "ally":
+                continue
+            if self._near_play(d.ex, d.ey, t):
+                continue        # our own fresh troop, dropped on the attackers
+            de = min((math.hypot(d.ex - x, d.ey - y) - g for x, y, g in hidden), default=1e9)
+            if de > 0.0:
+                continue        # out of reach of every hidden enemy
+            da = min((math.hypot(d.ex - x, d.ey - y) for x, y in allies), default=1e9)
+            de_raw = min(math.hypot(d.ex - x, d.ey - y) for x, y, _ in hidden)
+            if da < de_raw:
+                continue
+            d.owner = "enemy"
+            d.card_hint, d.card_sim = None, 0.0     # ally prototypes; not for an enemy
+            n += 1
+        return n
+
+    def _near_play(self, x: float, y: float, t: float) -> bool:
+        return any(0.0 <= t - p[0] <= self.PLAY_WINDOW and math.hypot(x - p[1], y - p[2]) <= self.PLAY_RADIUS
+                   for p in self.ally_plays)
+
+    def _fresh_play_time(self, x: float, y: float, t: float):
+        """Time of a play landing right here (with units left to give), else None."""
+        for p in self.ally_plays:
+            key = (round(p[0], 3), round(p[1], 2), round(p[2], 2))
+            left = self._play_budget.get(key, int(p[3]) if len(p) > 3 else 1)
+            age = t - p[0]
+            if (left > 0 and self.FRESH_PLAY_AGE[0] <= age <= self.FRESH_PLAY_AGE[1]
+                    and math.hypot(x - p[1], y - p[2]) <= self.FRESH_PLAY_RADIUS):
+                return p[0]
+        return None
+
+    def _play_with_budget(self, x: float, y: float, t: float):
+        """Closest recent play in reach that still has units to give: (key, distance)."""
+        best, bd = None, 1e9
+        for p in self.ally_plays:
+            key = (round(p[0], 3), round(p[1], 2), round(p[2], 2))
+            if key not in self._play_budget:
+                self._play_budget[key] = int(p[3]) if len(p) > 3 else 1
+            dist = math.hypot(x - p[1], y - p[2])
+            if (self._play_budget[key] > 0 and 0.0 <= t - p[0] <= self.PLAY_WINDOW
+                    and dist <= self.PLAY_RADIUS and dist < bd):
+                best, bd = key, dist
+        return best, bd
 
     def update(
         self,
@@ -1683,9 +1798,25 @@ class UnitTracker:
         t: float,
         cnn_classes: Tuple[str, ...] = (),
         enemy_allowed_units: Optional[set] = None,
+        ally_plays: Optional[List[Tuple[float, float, float]]] = None,
     ) -> List[UnitDetection]:
+        """ally_plays: (time, ego x, ego y[, units]) of our recent plays, same clock as t."""
+        self.ally_plays = list(ally_plays or [])
+        live = {(round(p[0], 3), round(p[1], 2), round(p[2], 2)) for p in self.ally_plays}
+        self._play_budget = {k: v for k, v in self._play_budget.items() if k in live}
         matched_t = set()
         matched_d = set()
+        self.reassigned = self._reclaim_hidden_enemies(dets, t)
+
+        # A badge-less blob right on one of our plays while its card is landing is that new
+        # troop: keep older ally tracks from jumping onto it (a Valkyrie dropped among our
+        # Minions was taken by a Minion track, so the policy saw an air unit instead).
+        fresh_play_t = {}
+        for di, d in enumerate(dets):
+            if d.owner == "ally" and d.source == "foreground":
+                pt = self._fresh_play_time(d.ex, d.ey, t)
+                if pt is not None:
+                    fresh_play_t[di] = pt
 
         for owner in ("ally", "enemy"):
             t_idx = [i for i, tr in enumerate(self.tracks) if tr.owner == owner]
@@ -1733,6 +1864,8 @@ class UnitTracker:
                                 cos = float(np.dot(tr.card_logits, d.card_logits) / (tn * dn))
                                 if cos < 0.25:
                                     app_pen = 1.6 * (0.25 - cos)
+                        if di in fresh_play_t and tr.first_t < fresh_play_t[di] - 0.3 and dist_raw > 0.8:
+                            continue    # older track jumping onto a landing troop: not a match
                         cost[ri, ci] = dist + dorm_pen + hp_pen + app_pen
 
             rows, cols = linear_sum_assignment(cost)
@@ -1776,10 +1909,51 @@ class UnitTracker:
                     tr.source = "predicted"
                     tr.confidence *= 0.80
                     alive_tracks.append(tr)
+                elif tr.owner == "ally" and (tr.ever_badged or tr.from_play):
+                    self._lost_legit[tr.track_id] = tr      # one of ours, may be picked up again
 
+        # With our plays known (live play), a badge-less ally can only be born where we played
+        # (at most as many as the card has units) or be one of our troops that was lost and
+        # shows up again (it gets its old track back). Our deck spawns nothing else, so any
+        # other new "ally" is a hidden enemy (near a recent enemy) or noise (dropped).
+        self._lost_legit = {k: tr for k, tr in self._lost_legit.items()
+                            if t - tr.last_seen_t <= self.LEGIT_REBIRTH_SEC}
+        lost_ours = [tr for tr in alive_tracks if tr.owner == "ally" and tr.missed > 0
+                     and (tr.ever_badged or tr.from_play)] + list(self._lost_legit.values())
+        recent_enemies = [(tr.x, tr.y, t - tr.last_seen_t) for tr in self.tracks
+                          if tr.owner == "enemy" and t - tr.last_seen_t <= self.HIDDEN_ENEMY_MAX_SEC]
+        self.orphans_to_enemy = self.orphans_dropped = self.revived = 0
         for i, d in enumerate(dets):
             if i in matched_d:
                 continue
+            born_from_play = False
+            if d.owner == "ally" and d.source == "foreground" and ally_plays is not None:
+                key_play, d_play = self._play_with_budget(d.ex, d.ey, t)
+                best, d_lost = None, 1e9
+                for tr in lost_ours:
+                    gap = t - tr.last_seen_t
+                    dist = math.hypot(d.ex - tr.x, d.ey - tr.y)
+                    if dist <= self.REVIVE_GATE + self.REVIVE_SPEED * gap and dist < d_lost:
+                        best, d_lost = tr, dist
+                if best is not None and d_lost <= d_play:
+                    best.update_from_det(d, t, cnn_classes=cnn_classes)
+                    lost_ours.remove(best)
+                    if best.track_id in self._lost_legit:
+                        del self._lost_legit[best.track_id]
+                        alive_tracks.append(best)
+                    self.revived += 1
+                    continue
+                if key_play is not None:
+                    self._play_budget[key_play] -= 1
+                    born_from_play = True
+                elif any(math.hypot(d.ex - x, d.ey - y) <= self.HIDDEN_ENEMY_GATE + self.HIDDEN_ENEMY_SPEED * g
+                         for x, y, g in recent_enemies):
+                    d.owner = "enemy"
+                    d.card_hint, d.card_sim = None, 0.0
+                    self.orphans_to_enemy += 1
+                else:
+                    self.orphans_dropped += 1
+                    continue
             tr = _Track(
                 track_id=self._next_id,
                 owner=d.owner,
@@ -1795,6 +1969,8 @@ class UnitTracker:
                 start_x=d.ex,
                 start_y=d.ey,
                 ever_badged=(d.source in ("badge", "clock")),
+                last_badge_t=t if d.source in ("badge", "clock") else -1e9,
+                from_play=(d.owner == "ally" and (born_from_play or self._near_play(d.ex, d.ey, t))),
                 seen_bar_count=1 if d.has_bar else 0,
                 clock_frames=1 if d.source == "clock" else 0,
                 air_score=d.air_cue,
@@ -1823,7 +1999,8 @@ class UnitTracker:
         # Prune stationary unbadged foreground-only ally artifacts (real ally buildings ALWAYS have blue bars!)
         cleaned_tracks: List[_Track] = []
         for tr in alive_tracks:
-            if not tr.ever_badged and tr.owner == "ally":
+            if not tr.ever_badged and tr.owner == "ally" and not tr.from_play:
+                # (troops born from one of our plays are ours by construction, even standing still)
                 age_sec = t - tr.first_t
                 disp = math.hypot(tr.x - tr.start_x, tr.y - tr.start_y)
                 if age_sec >= 1.1 and disp < 0.38:
@@ -2086,8 +2263,13 @@ class UnitDetector:
 
         return dets
 
-    def detect(self, frame: np.ndarray, t: Optional[float] = None) -> FrameResult:
-        """Detect and track all units and active spells in a single BGR frame."""
+    def detect(self, frame: np.ndarray, t: Optional[float] = None,
+               ally_plays: Optional[List[Tuple[float, float, float]]] = None) -> FrameResult:
+        """Detect and track all units and active spells in a single BGR frame.
+
+        ally_plays: (time, ego x, ego y) of our recent troop plays in the clock of t
+        (play.py's AllyCards); lets the tracker tell our fresh troops from enemies whose
+        badge is hidden."""
         t0 = time.perf_counter()
         self._frame_count += 1
         if t is None:
@@ -2341,6 +2523,7 @@ class UnitDetector:
             raw_dets, t,
             cnn_classes=self.enemy_cnn.classes,
             enemy_allowed_units=self._enemy_allowed_units,
+            ally_plays=ally_plays,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return FrameResult(units=units, spells=spells, elapsed_ms=elapsed_ms)
@@ -2356,7 +2539,7 @@ def encode_units_to_obs(
     specs: Optional[dict] = None,
     scale=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Encode detected units & spells into clash26 observation grid (8x144) and entities (2x16x14).
+    """Encode detected units & spells into clash26 observation grid (8 x layout.GRID_CELLS) and entities (2x16x14).
 
     Mirrors compute_obs_for_side() in ocean/clash26/clash26.h and perceived_units() in s2s.py.
     Supports:
@@ -2366,8 +2549,16 @@ def encode_units_to_obs(
     """
     grid = np.zeros((8, L.GRID_CELLS), dtype=np.float32)
     ents = np.zeros((2, 16, 14), dtype=np.float32)
-    cards = (specs or P.load_specs())["cards"]
-    cnt = [0, 0]
+    spec_d = specs or P.load_specs()
+    cards = spec_d["cards"]
+    n_unit_types = spec_d.get("num_unit_types", NUM_UNIT_TYPES)
+    from obs import card_ids_for
+    ids = card_ids_for(spec_d)
+    obs_uid = spec_d.get("obs_uid")   # v4.4: entity ids keep the v4 numbering
+    # Since the 45-card sim, compute_obs_for_side() sorts the entity list: allies by ego y
+    # descending (frontline first), enemies by ego y ascending (closest threat first).
+    entity_sorted = bool(spec_d.get("entity_sorted", 0))
+    pending_ents = ([], [])
 
     for u in units:
         ally = (u.owner == "ally")
@@ -2375,7 +2566,9 @@ def encode_units_to_obs(
         gy = min(max(int(u.y * L.GRID_Y / L.ARENA_H), 0), L.GRID_Y - 1)
         cell = gy * L.GRID_X + gx
         a = 0 if ally else 3
-        cid = CARD_IDS.get(u.card) if u.card else None
+        cid = ids.get(u.card) if u.card else None
+        if cid is not None and cid >= len(cards):
+            cid = None          # card not in this sim version (or a spawned token unit)
         ent_cid = cid
         if cid is not None:
             # Card known in 40-card sim: class from the card and absolute HP on the sim's scale
@@ -2390,7 +2583,7 @@ def encode_units_to_obs(
             # Known non-sim card (Bomber, Barbarians, Spear Goblins, Goblins, Goblin Hut/Cage):
             # encode true Tournament-Standard HP + exact class + closest functional sim proxy.
             hp_ts, _, u_cls, proxy_name = NON_SIM_CARD_SPECS[u.card]
-            ent_cid = CARD_IDS.get(proxy_name)
+            ent_cid = ids.get(u.card) if (obs_uid and u.card in ids) else ids.get(proxy_name)
             is_air = (u_cls == "air")
             is_tgtb = (u_cls == "targets_buildings")
             is_bld = (u_cls == "building")
@@ -2425,22 +2618,32 @@ def encode_units_to_obs(
             grid[6, cell] += v_bld * (1.0 if ally else -1.0)
 
         b = 0 if ally else 1
-        if cnt[b] < 16:
-            e = ents[b, cnt[b]]
-            cnt[b] += 1
-            e[0] = u.x / L.ARENA_W
-            e[1] = u.y / L.ARENA_H
-            e[2] = u.hp_frac
-            if ent_cid is not None:
-                e[3] = (ent_cid + 1) / NUM_UNIT_TYPES   # sim: (card + 1) / NUM_UNIT_TYPES (45)
-                cs = cards[ent_cid]
-                e[7] = float(cs["sem"][8])
-                e[8] = float(cs["sem"][10])
-            e[4] = 1.0 if is_air else 0.0
-            e[5] = 1.0 if is_bld else 0.0
-            e[6] = 1.0 if is_tgtb else 0.0
-            e[11] = float(np.clip(u.vx / 3.0, -2.0, 2.0))
-            e[12] = float(np.clip(u.vy / 3.0, -2.0, 2.0))
+        e = np.zeros(14, dtype=np.float32)
+        e[0] = u.x / L.ARENA_W
+        e[1] = u.y / L.ARENA_H
+        e[2] = u.hp_frac
+        if ent_cid is not None and obs_uid and ent_cid < len(obs_uid):
+            e[3] = obs_uid[ent_cid]               # v4.4: c26_obs_uid(card)
+        elif ent_cid is not None and ent_cid < len(cards):
+            e[3] = (ent_cid + 1) / n_unit_types   # sim: (card + 1) / NUM_UNIT_TYPES
+        if ent_cid is not None and ent_cid < len(cards):
+            cs = cards[ent_cid]
+            e[7] = float(cs["sem"][8])
+            e[8] = float(cs["sem"][10])
+        e[4] = 1.0 if is_air else 0.0
+        e[5] = 1.0 if is_bld else 0.0
+        e[6] = 1.0 if is_tgtb else 0.0
+        e[11] = float(np.clip(u.vx / 3.0, -2.0, 2.0))
+        e[12] = float(np.clip(u.vy / 3.0, -2.0, 2.0))
+        pending_ents[b].append((u.y, e))
+
+    for b in (0, 1):
+        lst = pending_ents[b]
+        if entity_sorted:
+            # Stable sort, like the sim's insertion sort: ties keep detection order.
+            lst = sorted(lst, key=lambda t: -t[0]) if b == 0 else sorted(lst, key=lambda t: t[0])
+        for k, (_, e) in enumerate(lst[:16]):
+            ents[b, k] = e
 
     if spells:
         for sp in spells:

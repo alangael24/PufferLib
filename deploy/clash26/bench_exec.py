@@ -22,7 +22,7 @@ import layout as L  # noqa: E402
 import nav  # noqa: E402
 import perception as P  # noqa: E402
 from device import Device  # noqa: E402
-from obs import CARD_IDS, ObsBuilder, elixir_rate  # noqa: E402
+from obs import CARD_IDS, ObsBuilder  # noqa: E402
 from play import PlayCorrection  # noqa: E402
 
 # Safe backline / mid-back cells on our side of the arena (never overlapping towers)

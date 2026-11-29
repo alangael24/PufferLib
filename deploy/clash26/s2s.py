@@ -45,38 +45,59 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
-from obs import CARD_IDS, OBS_SIZE, NUM_ACTIONS, ObsBuilder  # noqa: E402
+import layout as L  # noqa: E402
+from obs import CARD_IDS, ObsBuilder, obs_size  # noqa: E402
+from perception import load_specs  # noqa: E402
+
+NUM_CARDS = load_specs()["num_cards"]
+_G0 = 110 + NUM_CARDS                   # grid starts after the opponent card tracker
 from play import PlayCorrection  # noqa: E402
-from policy import Clash26Policy  # noqa: E402
+from policy import ckpt_grid, load_policy  # noqa: E402
 
 ID_TO_NAME = {}
 for _n, _i in CARD_IDS.items():
     ID_TO_NAME.setdefault(_i, _n)
 
-# Observation layout (compute_obs_for_side): see obs.py.
-SLICES = {
-    "belief": [10, 11],
-    "revealed": [17],
-    "freeze": list(range(24, 30)),
-    "tracker": list(range(110, 150)),
-    "grid": list(range(150, 150 + 8 * 144)),
-    "entities": list(range(150 + 8 * 144, OBS_SIZE)),
-}
-SLICES["units"] = SLICES["grid"] + SLICES["entities"]
-GRID0 = 150
-ENT0 = 150 + 8 * 144
+# Sim builds per grid: v4.2-v4.3 (18x32, 45 cards) is the copy in sim_v4/, v3 (9x16) the copy
+# in sim_v3/. The tree's clash26.h is v4.4 (109 cards, SIM_V44_DIR; specs_v44.json).
+SIM_HEADER_DIR = {(18, 32): os.path.join(HERE, "sim_v4"),
+                  (9, 16): os.path.join(HERE, "sim_v3")}
+SIM_V44_DIR = os.path.join(ROOT, "ocean/clash26")
+GRID0 = _G0
 ENT_SLOTS, ENT_FEAT = 16, 14
 UNIT_F = 12
 MAX_UNITS = 128
+
+
+def configure(grid):
+    """Set the grid (layout.set_grid) and the observation layout that depends on it:
+    OBS_SIZE, ENT0 and SLICES (compute_obs_for_side, see obs.py)."""
+    global OBS_SIZE, ENT0, SLICES
+    L.set_grid(*grid)
+    OBS_SIZE = obs_size(NUM_CARDS)
+    ENT0 = _G0 + 8 * L.GRID_CELLS
+    SLICES = {
+        "belief": [10, 11],
+        "revealed": [17],
+        "freeze": list(range(24, 30)),
+        "tracker": list(range(110, _G0)),
+        "grid": list(range(_G0, ENT0)),
+        "entities": list(range(ENT0, OBS_SIZE)),
+    }
+    SLICES["units"] = SLICES["grid"] + SLICES["entities"]
+
+
+configure((L.GRID_X, L.GRID_Y))
 
 
 def perceived_units(units, variant, rng, noise):
     """Grid channels 0-6 and the entity list from a unit list (s2s_units rows).
 
     variant: "exact" (the sim's encoding), "class" (class known, HP as health-bar
-    fraction), "notype" (owner + position + fraction only). Returns (grid 7x144, ents).
+    fraction), "notype" (owner + position + fraction only). Returns (grid 7xCELLS, ents).
     """
-    grid = np.zeros((7, 144), dtype=np.float32)
+    gx_n, gy_n = L.GRID_X, L.GRID_Y
+    grid = np.zeros((7, L.GRID_CELLS), dtype=np.float32)
     ents = np.zeros((2, ENT_SLOTS, ENT_FEAT), dtype=np.float32)
     cnt = [0, 0]
     for u in units:
@@ -87,9 +108,9 @@ def perceived_units(units, variant, rng, noise):
             ex = float(np.clip(ex + rng.normal(0, 0.4), 0, 17.999))
             ey = float(np.clip(ey + rng.normal(0, 0.4), 0, 31.999))
         frac = hp / mhp if mhp > 0 else 0.0
-        gx = min(max(int(ex * 9 / 18.0), 0), 8)
-        gy = min(max(int(ey * 16 / 32.0), 0), 15)
-        cell = gy * 9 + gx
+        gx = min(max(int(ex * gx_n / 18.0), 0), gx_n - 1)
+        gy = min(max(int(ey * gy_n / 32.0), 0), gy_n - 1)
+        cell = gy * gx_n + gx
         a = 0 if ally else 3
         if variant == "exact":
             if air:
@@ -116,10 +137,34 @@ def perceived_units(units, variant, rng, noise):
     return grid, ents
 
 
-def build_lib():
-    lib = os.path.join(tempfile.gettempdir(), "clash26_s2s.so")
+def live_units(rows, rng, noise):
+    """The sim's visible units as UnitDetection objects, as a perfect (or, with noise, a
+    lossy) detector reports them, for ObsBuilder to encode exactly like play.py does."""
+    from units import UnitDetection
+    dets = []
+    for i, r in enumerate(rows):
+        ex, ey = float(r[1]), float(r[2])
+        if noise:
+            if rng.random() < 0.15:
+                continue
+            ex = float(np.clip(ex + rng.normal(0, 0.4), 0, 17.999))
+            ey = float(np.clip(ey + rng.normal(0, 0.4), 0, 31.999))
+        cls = "building" if r[8] else "air" if r[6] else "targets_buildings" if r[7] else "ground"
+        cid = int(r[9])
+        dets.append(UnitDetection(id=i, owner="ally" if r[0] else "enemy", x=ex, y=ey,
+                                  hp_frac=float(r[3] / r[4]) if r[4] > 0 else 0.0,
+                                  unit_class=cls,
+                                  card=ID_TO_NAME[cid] if cid < NUM_CARDS else None))
+    return dets
+
+
+def build_lib(grid=None):
+    """Compile s2s.c against the sim of `grid` (default: the current layout grid)."""
+    grid = tuple(grid or (L.GRID_X, L.GRID_Y))
+    inc = SIM_HEADER_DIR[grid]
+    lib = os.path.join(tempfile.gettempdir(), f"clash26_s2s_{grid[0]}x{grid[1]}.so")
     src = os.path.join(HERE, "s2s.c")
-    hdr = os.path.join(ROOT, "ocean/clash26/clash26.h")
+    hdr = os.path.join(inc, "clash26.h")
     if not os.path.exists(lib) or os.path.getmtime(lib) < max(os.path.getmtime(src),
                                                               os.path.getmtime(hdr)):
         if platform.system() == "Darwin":
@@ -129,13 +174,20 @@ def build_lib():
         else:
             ray = ["-Iraylib-5.5_linux_amd64/include", "raylib-5.5_linux_amd64/lib/libraylib.a",
                    "-lGL", "-lX11", "-lm", "-lpthread", "-ldl"]
-        subprocess.run(["cc", "-O2", "-w", "-shared", "-fPIC", "-Iocean/clash26", "-Isrc",
+        subprocess.run(["cc", "-O2", "-w", "-shared", "-fPIC", "-I" + inc, "-Isrc",
                         src, "-o", lib] + ray, check=True, cwd=ROOT)
     return lib
 
 
 def load(lib_path):
+    """Load a built s2s library; checks it matches the current grid and obs size."""
     lib = ctypes.CDLL(lib_path)
+    dims = np.zeros(5, dtype=np.int32)
+    lib.s2s_dims.argtypes = [ctypes.c_void_p]
+    lib.s2s_dims(dims.ctypes.data_as(ctypes.c_void_p))
+    assert (dims[0], dims[1], dims[2], dims[3]) == (OBS_SIZE, L.NUM_ACTIONS, L.GRID_X, L.GRID_Y), \
+        f"{lib_path}: sim obs {dims[0]} grid {dims[2]}x{dims[3]}, deploy expects obs " \
+        f"{OBS_SIZE} grid {L.GRID_X}x{L.GRID_Y} (configure() / build_lib(grid))"
     lib.s2s_new.restype = ctypes.c_void_p
     lib.s2s_new.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.s2s_step.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -152,6 +204,8 @@ def run(job):
     """Play `games` matches in one mode; returns (mode, games, wins, crown diff, c0, c1)."""
     lib_path, ckpt, mode, games, seed, deck, bot, greedy, opp_deck, lv = job
     np.seterr(all="ignore")
+    policy = load_policy(ckpt)
+    configure(policy.grid)              # before load() and ObsBuilder: both follow the grid
     lib = load(lib_path)
     opp_deck_id = lv["opp_deck_id"]
     env = lib.s2s_new(seed, deck, 0 if opp_deck else opp_deck_id, bot)
@@ -160,7 +214,6 @@ def run(job):
     if opp_deck:
         cards = np.array([CARD_IDS[c] for c in opp_deck], dtype=np.int32)
         lib.s2s_set_opp_deck(env, cards.ctypes.data_as(ctypes.c_void_p))
-    policy = Clash26Policy(ckpt)
     # What deploy assumes about levels (play.py --levels): "user" for checkpoints trained
     # with the low-level profile, "none" (Lv 11) for older ones, whatever the sim runs.
     p1 = lv["p1_level"]
@@ -171,7 +224,7 @@ def run(job):
     rng = np.random.default_rng(seed)
     parts = mode.split("+")
     lag = sum(int(p[3:]) for p in parts if p.startswith("lag"))
-    PERC = {"pgrid", "pclass", "pnotype", "pent", "noise", "beliefself", "beliefregen"}
+    PERC = {"pgrid", "pclass", "pnotype", "pent", "plive", "noise", "beliefself", "beliefregen"}
     perc = {p for p in parts if p in PERC}
     extra = [p for p in parts[1:] if not p.startswith("lag") and p not in PERC] \
         if mode.startswith("deploy") else []
@@ -183,11 +236,16 @@ def run(job):
     played = collections.Counter()
     copy_idx = np.array(sorted({i for e in extra for i in SLICES[e]}), dtype=np.int64)
     obs = np.zeros(OBS_SIZE, dtype=np.float32)
-    mask = np.zeros(NUM_ACTIONS, dtype=np.uint8)
+    mask = np.zeros(L.NUM_ACTIONS, dtype=np.uint8)
+    cells = L.GRID_CELLS
     st = np.zeros(20, dtype=np.float32)
     logv = np.zeros(5, dtype=np.float32)
     ptr = lambda a: a.ctypes.data_as(ctypes.c_void_p)  # noqa: E731
     done_games = 0
+    # Per-game behaviour: card plays, time at full elixir, first tower lost / taken.
+    games_out = []
+    prev_log = np.zeros(5, dtype=np.float32)
+    g = None
     while done_games < games:
         lib.s2s_obs(env, ptr(obs), ptr(mask))
         lib.s2s_state(env, ptr(st))
@@ -197,10 +255,14 @@ def run(job):
                  "hand": [ID_TO_NAME[int(x)] for x in st[14:18]],
                  "next": ID_TO_NAME[int(st[18])]}
         pu = None
+        rows = None
         if perc - {"beliefself", "beliefregen"}:
             nu = lib.s2s_units(env, ptr(units), MAX_UNITS)
             rows = units[:nu * UNIT_F].reshape(nu, UNIT_F)
-            pu = perceived_units(rows, variant or "class", rng, "noise" in perc)
+            if "plive" in perc:
+                pu = live_units(rows, rng, "noise" in perc)
+            else:
+                pu = perceived_units(rows, variant or "class", rng, "noise" in perc)
         history.append((obs.copy(), mask.astype(bool), state, pu))
         seen_obs, seen_mask, seen, seen_pu = history[0]  # what perception reports now
         if mode.startswith("full"):
@@ -209,34 +271,66 @@ def run(job):
             seen = dict(seen, hand=list(seen["hand"]), match_time=now)
             if lag:
                 seen = correction.apply(now, seen)
+            if "plive" in perc and seen_pu is not None:
+                seen["units"] = seen_pu
             o, m = builder.build(seen)
             if len(copy_idx):
                 o[copy_idx] = seen_obs[copy_idx]
             if "beliefself" in perc:
                 o[10], o[11] = o[0], 0.0
-            if seen_pu is not None:
+            if seen_pu is not None and "plive" not in perc:
                 g, e = seen_pu
                 if variant:
-                    o[GRID0:GRID0 + 7 * 144] = g.reshape(-1)
+                    o[GRID0:GRID0 + 7 * cells] = g.reshape(-1)
                 if "pent" in perc:
                     o[ENT0:ENT0 + 2 * ENT_SLOTS * ENT_FEAT] = e.reshape(-1)
+        if g is None:
+            g = {"plays": collections.Counter(), "steps": 0, "full": 0, "lost": None,
+                 "took": None, "t_end": 0.0, "place": []}
+        g["steps"] += 1
+        g["full"] += state["elixir"] >= 9.95
+        g["t_end"] = now
+        for i in range(6):
+            if not state["alive"][i]:
+                key = "lost" if i < 3 else "took"
+                if g[key] is None:
+                    g[key] = (now, ("left", "right", "king")[i % 3])
         a, _, _ = policy.act(o, m, greedy=greedy, rng=rng)
         if a:
-            slot = (a - 1) // 144
+            slot = (a - 1) // cells
             card = (seen if not mode.startswith("full") else state)["hand"][slot]
             played[card] += 1
+            g["plays"][card] += 1
+            # Where it went and what it answered: the closest enemy troop on our half
+            # (ego y < 16) at that moment, if any (from the true unit list).
+            if rows is None:
+                nu = lib.s2s_units(env, ptr(units), MAX_UNITS)
+                rows = units[:nu * UNIT_F].reshape(nu, UNIT_F)
+            foes = rows[(rows[:, 0] == 0) & (rows[:, 2] < 16.0)] if len(rows) else rows
+            th = foes[np.argmin(foes[:, 2])] if len(foes) else None
+            g["place"].append((round(now, 1), card, int((a - 1) % cells),
+                               round(float(th[1]), 1) if th is not None else -1.0,
+                               round(float(th[2]), 1) if th is not None else -1.0,
+                               ID_TO_NAME.get(int(th[9]), "token") if th is not None else ""))
             if not mode.startswith("full"):
-                builder.note_play(now, (a - 1) % 144)
+                builder.note_play(now, (a - 1) % cells)
                 if lag and card is not None:
                     correction.note(now, seen, slot)
         if lib.s2s_step(env, int(a)):
+            lib.s2s_log(env, ptr(logv))
+            d = logv - prev_log
+            prev_log = logv.copy()
+            g.update(win=float(d[1]), crowns_us=float(d[3]), crowns_bot=float(d[4]),
+                     plays=dict(g["plays"]))
+            games_out.append(g)
+            g = None
             done_games += 1
             policy.reset()
             builder.reset()
             correction.reset()
             history.clear()
     lib.s2s_log(env, ptr(logv))
-    return (mode, *[float(x) for x in logv], dict(played))
+    return (mode, *[float(x) for x in logv], dict(played), games_out)
 
 
 def main():
@@ -259,6 +353,7 @@ def main():
     ap.add_argument("--opp-deck", default="",
                     help="comma-separated 8 card names for the bot (default: random sim deck)")
     args = ap.parse_args()
+    configure(ckpt_grid(args.ckpt))
     lib_path = build_lib()
     modes = args.modes.split(",")
     per = max(1, args.games // args.workers)

@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import layout as L  # noqa: E402
 import units as U  # noqa: E402
-from obs import ObsBuilder, GRID_CELLS  # noqa: E402
+from obs import ObsBuilder  # noqa: E402
 
 OUT_DIR = os.path.join(HERE, "out")
 
@@ -296,8 +296,8 @@ def test_ground_truth_and_tracking():
     # Indices 0..149 must match identically; grid (150..1302) and entities (1302..1750) must be populated!
     assert np.allclose(obs_empty[:150], obs_full[:150]), "Non-unit obs slices changed!"
     assert obs_empty[150:].sum() == 0.0
-    assert np.abs(obs_full[150:150 + 8 * GRID_CELLS]).sum() > 1.0, "Unit/spell grid empty!"
-    assert np.abs(obs_full[150 + 8 * GRID_CELLS:]).sum() > 1.0, "Entity list empty!"
+    assert np.abs(obs_full[150:150 + 8 * L.GRID_CELLS]).sum() > 1.0, "Unit/spell grid empty!"
+    assert np.abs(obs_full[150 + 8 * L.GRID_CELLS:]).sum() > 1.0, "Entity list empty!"
     print("[PASS] obs.py integration: grid & entity slots populated, non-unit slices bit-identical")
 
 
@@ -397,8 +397,48 @@ def test_enemy_cnn_and_hp_scale():
           f"rec_235156 f=85 enemy cards={en_cards}")
 
 
+def test_tracker_legit_allies():
+    """With our plays known, badge-less allies are only born at our plays (up to the card's
+    unit count) or revive one of our lost troops; a blob where an enemy just lost its badge
+    is that enemy, and anything else is dropped (Training Camp 2026-11-28: Barbarians under a
+    Valkyrie spin became "allies")."""
+    from units import UnitTracker, _RawDet
+
+    def det(owner, x, y, source):
+        return _RawDet(owner=owner, px=0.0, py=0.0, ex=x, ey=y, hp_frac=0.8 if source == "badge" else 1.0,
+                       has_bar=source == "badge", bar_len=20 if source == "badge" else 0,
+                       source=source, confidence=0.9, bbox_px=(0, 0, 1, 1))
+
+    tr = UnitTracker()
+    plays = [(0.0, 4.0, 10.0, 1)]                       # one Giant at (4, 10)
+    # t=0.5: Barbarian (enemy, badged) at (5, 13); our Giant appears at the play, plus a
+    # second blob next to it (dust): only one may be born from a 1-unit play.
+    for k, t in enumerate((0.5, 0.75, 1.0)):
+        tr.update([det("enemy", 5.0, 13.0 - 0.2 * k, "badge"), det("ally", 4.0, 10.0, "foreground"),
+                   det("ally", 4.6, 10.4, "foreground")], t, ally_plays=plays)
+    allies = [x for x in tr.tracks if x.owner == "ally"]
+    assert len(allies) == 1 and allies[0].from_play, [(x.x, x.y) for x in allies]
+    # t=1.25: the enemy's badge is hidden; a blob shows up where it was -> enemy, not ally.
+    out = tr.update([det("ally", 4.0, 10.0, "foreground"), det("ally", 5.1, 12.4, "foreground")],
+                    1.25, ally_plays=plays)
+    assert sum(u.owner == "ally" for u in out) == 1, [(u.owner, u.x, u.y) for u in out]
+    assert any(u.owner == "enemy" and abs(u.y - 12.4) < 0.6 for u in out), [(u.owner, u.x, u.y) for u in out]
+    # A badge-less blob far from plays, our troops and enemies is noise: dropped.
+    out = tr.update([det("ally", 4.0, 10.0, "foreground"), det("ally", 15.0, 3.0, "foreground")],
+                    1.5, ally_plays=plays)
+    assert not any(abs(u.x - 15.0) < 0.5 for u in out), [(u.owner, u.x, u.y) for u in out]
+    # Our Giant is lost for 1.5 s and found again a bit further: it gets its old track back.
+    gid = allies[0].track_id
+    for t in (1.75, 2.0, 2.25, 2.5, 2.75):
+        tr.update([], t, ally_plays=plays)
+    out = tr.update([det("ally", 4.0, 11.2, "foreground")], 3.0, ally_plays=plays)
+    assert [u.id for u in out if u.owner == "ally"] == [gid], [(u.id, u.owner) for u in out]
+    print("[PASS] Tracker legit allies: play budget, hidden enemy reclaimed, noise dropped, revival keeps id")
+
+
 def main():
     test_empty_900x2000()
+    test_tracker_legit_allies()
     test_resolution_parity()
     test_ground_truth_and_tracking()
     test_ranked_arenas_and_spawners()

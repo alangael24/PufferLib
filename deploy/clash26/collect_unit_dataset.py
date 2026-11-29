@@ -46,18 +46,25 @@ def main():
     spec_path = os.path.abspath(sys.argv[1])
     out_dir = os.path.dirname(spec_path)
     spec = json.load(open(spec_path))
-    rec = os.path.join(ROOT, "deploy/clash26", spec["recording"]) \
-        if not os.path.isabs(spec["recording"]) else spec["recording"]
     calib = L.load_calib()
-    frames = sorted(glob.glob(os.path.join(rec, "*.png")))
-    times = {}
-    for line in open(os.path.join(rec, "log.jsonl")):
-        r = json.loads(line)
-        if "frame" in r:
-            times[r["frame"]] = r["t"]
     rows = []
     np.seterr(all="ignore")
     for m in spec["matches"]:
+        # A recording holds several matches (record.py: frames + "frame"/"t" rows), or one
+        # match per play.py run (out/play_*: raw/<step>.png + "step"/"wall" rows).
+        rec = m.get("recording", spec.get("recording"))
+        rec = os.path.join(ROOT, "deploy/clash26", rec) if not os.path.isabs(rec) else rec
+        # play.py runs keep the clean frames in raw/ (the top-level ones are annotated).
+        frames = sorted(glob.glob(os.path.join(rec, "raw", "*.png")) or glob.glob(os.path.join(rec, "*.png")))
+        times = {}
+        for line in open(os.path.join(rec, "log.jsonl")):
+            r = json.loads(line)
+            if "frame" in r:
+                times[r["frame"]] = r["t"]
+            elif "step" in r:
+                times[r["step"]] = r["wall"]
+        if "frames" not in m:
+            m["frames"] = [0, len(frames) - 1]
         det = UnitDetector()
         tracks = collections.defaultdict(list)
         f0, f1 = m["frames"]
@@ -90,7 +97,7 @@ def main():
                 names.append(name)
                 feats.append(unit_crop_feature(img, cx, cy))
             cls = collections.Counter(o[3] for o in obs).most_common(1)[0][0]
-            deck = spec["player_deck"] if owner == "ally" else m["opp_deck"]
+            deck = spec["player_deck"] if owner == "ally" else m.get("opp_deck", [])
             rows.append({
                 "match": m["match"], "track": f"{owner}_{tid:04d}", "owner": owner,
                 "frames": [obs[0][0], obs[-1][0]], "n": len(obs), "class": cls,

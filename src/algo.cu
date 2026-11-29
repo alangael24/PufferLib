@@ -930,6 +930,11 @@ void arch_backward(Arch* p, Weights& w,
     puf_dw_join(stream); // sycn dW GEMMs before muon reads weight grads.
 }
 
+#ifdef PUFFER_CLASH26
+void clash26_link_skip(void* enc_act, void* dec_act);
+void clash26_set_train_actions(void* dec_act, const float* mb_actions);
+#endif
+
 Activations arch_reg_train(Arch* p, Weights& w,
         Allocator* acts, Allocator* grads, int B_TT) {
     Activations a;
@@ -939,6 +944,9 @@ Activations arch_reg_train(Arch* p, Weights& w,
     p->encoder.reg_train(w.encoder, a.encoder, acts, grads, B_TT);
     p->decoder.reg_train(w.decoder, a.decoder, acts, grads, B_TT);
     p->network.reg_train(w.network, a.network, acts, grads, B_TT);
+#ifdef PUFFER_CLASH26
+    clash26_link_skip(a.encoder, a.decoder);
+#endif
     return a;
 }
 
@@ -951,6 +959,9 @@ Activations arch_reg_rollout(Arch* p, Weights& w,
     p->encoder.reg_rollout(w.encoder, a.encoder, acts, B_inf);
     p->decoder.reg_rollout(w.decoder, a.decoder, acts, B_inf);
     p->network.reg_rollout(w.network, a.network, acts, B_inf);
+#ifdef PUFFER_CLASH26
+    clash26_link_skip(a.encoder, a.decoder);
+#endif
     return a;
 }
 
@@ -1310,7 +1321,7 @@ struct PPOKernelArgs {
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
-    int T_seq, A_total, N;
+    int T_seq, A_total, fused_cols, N;
     bool is_continuous;
 };
 
@@ -1373,6 +1384,34 @@ __device__ __forceinline__ float ppo_discrete_logsumexp(
     return max_logit + __logf(sum);
 }
 
+#ifdef PUFFER_CLASH26
+// Autoregressive 1x1-tile (18x32) masked logsumexp for chosen hand slot s (0..3).
+// The card head has card_n entries (WAIT, 4 slots, champion ability); action_mask[mask_base
+// + card_n + a] stores a 4-bit bitmask (bit 1<<s = slot s legal at tile a). Only hand slots
+// have a tile (card 1..card_n-2); WAIT (0) and the ability (card_n-1) do not.
+__device__ __forceinline__ float clash26_tile_logsumexp(
+        const precision_t* __restrict__ logits, int logits_base,
+        int slot, int A, int card_n,
+        const precision_t* __restrict__ mask, int mask_base,
+        float* __restrict__ cache) {
+    int bit = 1 << slot;
+    int loff = card_n + slot * A;
+    float max_logit = -INFINITY;
+    float sum = 0.0f;
+    for (int a = 0; a < A; ++a) {
+        int mb = (int)(to_float(mask[mask_base + card_n + a]) + 0.5f);
+        float l = (mb & bit) ? to_float(logits[logits_base + loff + a]) : -1e4f;
+        cache[a] = l;
+        if (l > max_logit) {
+            sum *= __expf(max_logit - l);
+            max_logit = l;
+        }
+        sum += __expf(l - max_logit);
+    }
+    return max_logit + __logf(sum);
+}
+#endif
+
 __device__ __forceinline__ void ppo_continuous_head(
         float mean, float log_std, float action,
         float* out_logp, float* out_entropy) {
@@ -1396,18 +1435,18 @@ __global__ void cache_imp_and_v(
         precision_t* __restrict__ imp_out,
         precision_t* __restrict__ value_out,
         float* __restrict__ logps,
-        float* __restrict__ new_lp_out) {
+        float* __restrict__ new_lp_out,
+        int mask_stride) {
     int NT = (int)dec_out.shape[0] * (int)dec_out.shape[1];
     int fused_cols = (int)dec_out.shape[2];
-    int A_total = fused_cols - 1;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= NT) {
         return;
     }
     int logits_base = idx * fused_cols;
-    int at_base = idx * A_total;
+    int at_base = idx * mask_stride;
     precision_t* logits = dec_out.data;
-    value_out[idx] = logits[logits_base + A_total];
+    value_out[idx] = logits[logits_base + fused_cols - 1];
 
     float new_lp = 0.0f;
     if (logstd.data) {
@@ -1420,6 +1459,28 @@ __global__ void cache_imp_and_v(
             new_lp += lp;
         }
     } else {
+#ifdef PUFFER_CLASH26
+        int card_act = (int)actions[idx * NUM_ATNS];
+        int tile_act = (int)actions[idx * NUM_ATNS + 1];
+        float cache[PPO_MAX_HEAD_A];
+        int A0 = act_sizes[0];
+        float lse0 = ppo_discrete_logsumexp(
+            logits, logits_base, 0, A0, action_mask, at_base, cache);
+        for (int a = 0; a < A0; ++a) {
+            logps[at_base + a] = cache[a] - lse0;
+        }
+        new_lp += cache[card_act] - lse0;
+        if (card_act > 0 && card_act < A0 - 1) {
+            int s = card_act - 1;
+            int A1 = act_sizes[1];
+            float lse1 = clash26_tile_logsumexp(
+                logits, logits_base, s, A1, A0, action_mask, at_base, cache);
+            for (int a = 0; a < A1; ++a) {
+                logps[at_base + A0 + a] = cache[a] - lse1;
+            }
+            new_lp += cache[tile_act] - lse1;
+        }
+#else
 #ifdef PUFFER_NETHACK
         int verb = (int)actions[idx * NUM_ATNS];
 #endif
@@ -1451,6 +1512,7 @@ __global__ void cache_imp_and_v(
 #endif
             logits_offset += A;
         }
+#endif
     }
     new_lp_out[idx] = new_lp;
     imp_out[idx] = from_float(__expf(new_lp - to_float(old_logprobs[idx])));
@@ -1469,9 +1531,10 @@ Prec arch_forward_train(Arch* p, Weights& w,
     Prec dec_out = p->decoder.forward(
         w.decoder, activations.decoder, *puf_squeeze(&h, 0), stream);
     Prec dec = *puf_unsqueeze(&dec_out, 0, B, TT);
+    int mask_stride = (int)g.mb_action_mask.shape[2];
     cache_imp_and_v<<<grid_size(B * TT), BLOCK_SIZE, 0, stream>>>(
         dec, g.mb_actions.data, g.mb_logprobs.data, g.mb_action_mask.data,
-        logstd, act_sizes, g.mb_imp.data, g.mb_gae_v.data, logps, new_lp);
+        logstd, act_sizes, g.mb_imp.data, g.mb_gae_v.data, logps, new_lp, mask_stride);
     return dec;
 }
 
@@ -1490,7 +1553,7 @@ __global__ void ppo_loss_compute(
 
     if (idx < total_elements) {
         int nt = idx;
-        int logits_base = nt * (a.A_total + 1);
+        int logits_base = nt * a.fused_cols;
         int at_base = nt * a.A_total;  // logits-grad + mask base (A_total cols)
 
         float adv_for_pg = to_float(g.advantages[nt]);
@@ -1542,6 +1605,9 @@ __global__ void ppo_loss_compute(
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
             }
         } else {
+#ifdef PUFFER_CLASH26
+            int card_act = (int)g.actions[nt * a.num_atns];
+#endif
 #ifdef PUFFER_NETHACK
             int verb = (int)g.actions[nt * a.num_atns];
             float verb_mix_scale = 1.0f;
@@ -1549,6 +1615,15 @@ __global__ void ppo_loss_compute(
             int logits_offset = 0;
             for (int h = 0; h < a.num_atns; ++h) {
                 int A = a.act_sizes[h];
+#ifdef PUFFER_CLASH26
+                if (h == 1 && (card_act == 0 || card_act == a.act_sizes[0] - 1)) {
+                    for (int j = 0; j < A; ++j) {
+                        a.grad_logits[at_base + logits_offset + j] = 0.0f;
+                    }
+                    logits_offset += A;
+                    continue;
+                }
+#endif
 #ifdef PUFFER_NETHACK
                 if (!nethack_head_used(verb, h)) {
                     for (int j = 0; j < A; ++j) {
@@ -1631,7 +1706,7 @@ void ppo_loss_fwd_bwd(
         PPOBufs& bufs, bool is_continuous,
         cudaStream_t stream) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
-    int A_total = fused_cols - 1;  // last column is value
+    int A_total = (int)bufs.grad_logits.shape[2];
     int total = N * T;
     int ppo_grid = (total + PPO_THREADS - 1) / PPO_THREADS;
 
@@ -1650,14 +1725,14 @@ void ppo_loss_fwd_bwd(
         .grad_values_pred = bufs.grad_values.data,
         .logits = dec_out.data,
         .logstd = is_continuous ? logstd.data : NULL,
-        .values_pred = dec_out.data + A_total,
+        .values_pred = dec_out.data + (fused_cols - 1),
         .act_sizes = act_sizes,
         .action_mask = graph.mb_action_mask.data,
         .num_atns = NUM_ATNS,
         .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
-        .T_seq = T, .A_total = A_total, .N = N,
+        .T_seq = T, .A_total = A_total, .fused_cols = fused_cols, .N = N,
         .is_continuous = is_continuous,
     };
     ppo_loss_compute<<<ppo_grid, PPO_THREADS, 0, stream>>>(

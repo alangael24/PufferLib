@@ -25,8 +25,9 @@ import layout as L  # noqa: E402
 import nav  # noqa: E402
 import perception as P  # noqa: E402
 from device import Device  # noqa: E402
-from obs import CARD_IDS, GRID_CELLS, ObsBuilder, OpponentTracker, elixir_rate  # noqa: E402
-from policy import Clash26Policy  # noqa: E402
+from obs import CARD_IDS, ObsBuilder, OpponentTracker, elixir_rate, obs_size, OBS_TAIL_V46  # noqa: E402
+from perception import load_specs  # noqa: E402
+from policy import load_policy  # noqa: E402
 from units import CARD_TO_CLASS, SPELL_CARD_SET, UnitDetector, draw_detections  # noqa: E402
 
 DEFAULT_CKPT = os.path.join(ROOT, "checkpoints/clash26/1795750504725/0000000999817216.bin")
@@ -205,7 +206,7 @@ class PlayCorrection:
                 if age >= self.CONFIRM_TIMEOUT:
                     self.dropped_count += 1
                     if builder is not None:
-                        builder.cancel_play(p["t"], p["cell"])
+                        builder.cancel_play(p["t"], p["cell"], card=p["card"])
                     if ally_cards is not None:
                         ally_cards.cancel_play(p["wall"], p["card"], p["cell"])
                     events.append({
@@ -245,7 +246,7 @@ class PlayCorrection:
             settling = (p["refilled_wall"] is not None
                         and (wall - p["refilled_wall"]) < self.SLOT_SETTLE)
             if (not p["confirmed"]) or ph == p["card"] or ph is None or settling:
-                mask[1 + s * GRID_CELLS:1 + (s + 1) * GRID_CELLS] = False
+                mask[1 + s * L.GRID_CELLS:1 + (s + 1) * L.GRID_CELLS] = False
         return mask
 
 
@@ -253,28 +254,34 @@ class AllyCards:
     """Name our own units after the plays we sent.
 
     A new ally track that shows up within WINDOW s of one of our plays and within RADIUS
-    tiles of its cell is that card (swarms give several tracks for one play). Tracks keep
-    the name for as long as the detector keeps their id.
+    tiles of its cell is that card. Only tracks first seen after the play are named, and a
+    play names at most as many tracks as the card has units (Giant 1, Archers 2, Minions 3):
+    before, every ally track near a play took its name, and one Giant play turned five
+    nearby tracks into "giant" (Training Camp, 2026-11-28). Tracks keep the name for as
+    long as the detector keeps their id.
     """
     WINDOW = 3.5
     RADIUS = 2.5
+    BORN_SLACK = 0.3    # s: a track first seen this long before the play still counts
 
-    def __init__(self, deck=None):
+    def __init__(self, deck=None, counts=None):
         # Our units can only be cards of our deck: a detector guess outside it (prototypes
         # from older decks) is dropped, so it cannot put a wrong HP scale into the grid.
         self.deck = set(deck) if deck else None
+        self.counts = dict(counts or {})     # card name -> units per play (default 1)
         self.reset()
 
     def reset(self):
-        self.plays = []        # (wall time, card, ego x, ego y)
+        self.plays = []        # [wall time, card, ego x, ego y, names left]
         self.by_track = {}
+        self.first_seen = {}   # track id -> wall time first seen
 
     def note(self, wall, card, cell):
         if not card or card in SPELL_CARD_SET:
             return
         from obs import cell_to_ego
         x, y = cell_to_ego(cell)
-        self.plays.append((wall, card, x, y))
+        self.plays.append([wall, card, x, y, self.counts.get(card, 1)])
 
     def cancel_play(self, wall, card, cell):
         """Remove a dropped play so it cannot misname nearby ally tracks."""
@@ -282,33 +289,49 @@ class AllyCards:
             return False
         from obs import cell_to_ego
         x, y = cell_to_ego(cell)
-        for i, (pw, pcard, px, py) in enumerate(self.plays):
+        for i, (pw, pcard, px, py, _) in enumerate(self.plays):
             if pcard == card and abs(pw - wall) < 0.05 and abs(px - x) < 1e-3 and abs(py - y) < 1e-3:
                 self.plays.pop(i)
                 return True
         return False
+
+    def play_points(self, wall):
+        """(time, ego x, ego y, units) of the recent troop plays, for UnitDetector.detect()."""
+        return [(p[0], p[2], p[3], self.counts.get(p[1], 1)) for p in self.plays
+                if wall - p[0] < self.WINDOW]
 
     def apply(self, wall, units):
         self.plays = [p for p in self.plays if wall - p[0] < self.WINDOW]
         for u in units:
             if u.owner != "ally":
                 continue
+            born = self.first_seen.setdefault(u.id, wall)
             if self.deck is not None and u.card not in self.deck:
                 u.card = None
             if u.id in self.by_track:
                 u.card = self.by_track[u.id]
             else:
-                # Prefer our own recorded plays over the visual prototype guess (ground truth!).
-                near = [(np.hypot(u.x - x, u.y - y), card) for _, card, x, y in self.plays]
+                # Prefer our own recorded plays over the visual prototype guess (ground truth!),
+                # but only plays this track appeared after and that still have units to name.
+                near = [(np.hypot(u.x - p[2], u.y - p[3]), k) for k, p in enumerate(self.plays)
+                        if p[4] > 0 and born >= p[0] - self.BORN_SLACK]
                 near = [d for d in near if d[0] < self.RADIUS]
                 if near:
-                    u.card = min(near)[1]
+                    p = self.plays[min(near)[1]]
+                    p[4] -= 1
+                    u.card = p[1]
                     self.by_track[u.id] = u.card
                 elif u.card:
                     self.by_track[u.id] = u.card
             if u.card and u.card in CARD_TO_CLASS:
                 u.unit_class = CARD_TO_CLASS[u.card]
         return units
+
+
+def unit_counts(builder):
+    """Units per play for every card name (count feature of the sim specs, sem[14] * 6)."""
+    return {name: max(1, int(round(builder.cards[cid]["sem"][14] * 6)))
+            for name, cid in CARD_IDS.items() if cid < len(builder.cards)}
 
 
 def deck_card_names(builder, deck_id):
@@ -352,7 +375,13 @@ def main():
     ap.add_argument("--opp-tower-level", type=int, default=None,
                     help="opponent tower level (default: same as ours)")
     ap.add_argument("--seconds", type=float, default=200)
+    ap.add_argument("--start-training", action="store_true",
+                    help="start a Training Camp match once everything is loaded, so the policy "
+                         "plays from the first second (never a ranked match)")
     ap.add_argument("--save-every", type=int, default=2, help="save every Nth annotated step")
+    ap.add_argument("--save-raw", action="store_true",
+                    help="also save every raw frame (raw/NNNN.png, step numbers as in log.jsonl) "
+                         "so perception can be replayed offline with our plays")
     ap.add_argument("--play-mode", choices=("tap", "swipe"), default=None,
                     help="input method for playing cards (default: calib.json play_mode = tap)")
     ap.add_argument("--tap-delay-ms", type=int, default=None,
@@ -360,8 +389,9 @@ def main():
     ap.add_argument("--swipe-ms", type=int, default=None,
                     help="swipe duration in ms when --play-mode swipe is used")
     ap.add_argument("--greedy", action="store_true",
-                    help="argmax instead of sampling; it under-plays, because the play "
-                         "probability is spread over hundreds of cells while 'wait' is one")
+                    help="argmax instead of sampling. v2 checkpoints under-play with it (play "
+                         "probability spread over hundreds of cells, 'wait' is one); v3 uses "
+                         "the two-stage wait rule, v4 the best card then its best tile")
     args = ap.parse_args()
     np.seterr(all="ignore")
 
@@ -370,25 +400,63 @@ def main():
     tap_delay_ms = calib.get("tap_delay_ms", 90) if args.tap_delay_ms is None else args.tap_delay_ms
     swipe_ms = calib.get("swipe_ms", 220) if args.swipe_ms is None else args.swipe_ms
 
-    policy = Clash26Policy(args.ckpt)
+    policy = load_policy(args.ckpt)
+    L.set_grid(*policy.grid)            # 9x16 up to v3, 18x32 (1 tile) from v4
+    # The checkpoint's input size says which sim version it was trained on: 1750 = 40 cards
+    # (specs_obs1750.json), otherwise the current clash26.h (specs.json).
+    specs = load_specs()
+    if getattr(policy, "obs_layout", "") == "v44":
+        specs = load_specs(os.path.join(HERE, "specs_v44.json"))     # 109 cards
+    elif getattr(policy, "obs_layout", "") == "v46":
+        specs = load_specs(os.path.join(HERE, "specs_v46.json"))     # 109 cards + own cycle
+    elif policy.obs_size != obs_size(specs["num_cards"]):
+        old = os.path.join(HERE, "specs_obs1750.json")
+        specs = json.load(open(old))
+    tail = OBS_TAIL_V46 if specs.get("layout") == "v46" else 0
+    assert policy.obs_size == obs_size(specs["num_cards"], specs.get("obs_global", 18), tail), \
+        f"checkpoint expects obs {policy.obs_size}; no specs file matches"
+    print(f"checkpoint obs {policy.obs_size}: {specs['num_cards']} cards, {specs['num_decks']} decks, "
+          f"{type(policy).__name__} grid {L.GRID_X}x{L.GRID_Y}")
     opp_level = args.opp_level or (4 if args.levels == "user" else 11)
-    builder = ObsBuilder(deck_id=args.deck_id, levels=None if args.levels == "none" else "user",
+    builder = ObsBuilder(deck_id=args.deck_id, specs=specs, levels=None if args.levels == "none" else "user",
                          opp_level=opp_level, opp_tower_level=args.opp_tower_level)
     print(f"levels: ours={args.levels} opp cards Lv {opp_level} "
           f"towers ours={builder.my_tower_max} opp={builder.opp_tower_max}")
     opp_tracker = OpponentTracker(builder.cards)
     correction = PlayCorrection(builder.cards)
     detector = UnitDetector()
-    ally_cards = AllyCards(deck=deck_card_names(builder, args.deck_id))
+    ally_cards = AllyCards(deck=deck_card_names(builder, args.deck_id), counts=unit_counts(builder))
     hands = P.HandTracker(calib)
     towers = P.TowerTracker()
     digits = P.DigitReader()
     dev = Device()
     st = dev.stream(scale=0.5)
     st.latest()
+    if args.start_training:
+        # Everything is loaded: start Training Camp now, so no seconds are lost to start-up.
+        frame0, _ = st.latest()
+        state0 = nav.screen_state(frame0)
+        if state0 not in ("menu", "results", "other_tab"):
+            # Only navigate from screens we recognise (never tap blindly on, e.g., a
+            # ranked results screen with "Play Again").
+            print(f"--start-training: screen is '{state0}', not the main menu; doing nothing")
+            st.close()
+            dev.close()
+            return
+        if state0 == "results":
+            dev.tap(int(0.5 * dev.width), int(0.825 * dev.height))
+            time.sleep(4)
+        if not nav.start_training(dev):
+            print("could not start Training Camp")
+            st.close()
+            dev.close()
+            return
+        print("Training Camp match started")
 
     out_dir = os.path.join(HERE, "out", time.strftime("play_%H%M%S"))
     os.makedirs(out_dir)
+    if args.save_raw:
+        os.makedirs(os.path.join(out_dir, "raw"))
     log = open(os.path.join(out_dir, "log.jsonl"), "w")
     t0 = time.time()
     last_secs, last_secs_t, lost = None, None, 0
@@ -399,7 +467,15 @@ def main():
         frame, _ = st.latest()
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         secs = digits.seconds_left(frame, hsv)
-        if secs is None:
+        if secs is None and last_secs is not None and digits.timer_visible(frame, hsv) \
+                and last_secs - (tick - last_secs_t) > -3.0:
+            # Red digits (last 30 s of regulation / overtime): the clock is on screen but our
+            # white digit templates cannot read it. Keep counting down from the last reading
+            # so the battle goes on and the 0:00 -> 2:00 overtime switch is still seen.
+            lost = 0
+            secs = max(0.0, last_secs - (tick - last_secs_t))
+            last_secs, last_secs_t = secs, tick
+        elif secs is None:
             lost += 1
             if lost * STEP > 3.0 and last_secs is not None:
                 print("timer gone for 3 s: match over")
@@ -417,13 +493,16 @@ def main():
                 correction.reset()
                 detector.reset()
                 ally_cards.reset()
-            # Overtime: the clock restarts at 2:00 ("Overtime") after regulation hits 0:00.
+            # Overtime: the clock restarts at 2:00 ("Overtime") after regulation hits 0:00. The
+            # first overtime frame was once read as 3:00 (match_time 0 for a step): cap it.
+            if last_secs is not None and last_secs < 15 and secs > 120:
+                secs = 120
             if last_secs is not None and not overtime and last_secs < 15 and secs > last_secs + 60:
                 overtime = True
                 print("overtime")
             last_secs, last_secs_t = secs, tick
         hand, nxt = hands.update(frame)
-        det = detector.detect(frame, t=tick)
+        det = detector.detect(frame, t=tick, ally_plays=ally_cards.play_points(tick))
         units = ally_cards.apply(tick, det.units)
         match_time = float(np.clip((300.0 - secs) if overtime else (180.0 - secs), 0.0, 300.0))
         opp_state = opp_tracker.update(match_time, units, det.spells)
@@ -462,7 +541,7 @@ def main():
                 dev.swipe(x1, y1, x2, y2, swipe_ms)
             slot, cell = L.decode_action(action)
             card = state["hand"][slot]
-            builder.note_play(state["match_time"], cell)
+            builder.note_play(state["match_time"], cell, card=card)
             correction.note(tick, state, slot, cell=cell, perceived_elixir=perceived["elixir"])
             ally_cards.note(tick, card, cell)
             sent = True
@@ -476,6 +555,9 @@ def main():
                               "action": action, "value": round(value, 4), "sent": sent,
                               "play_events": play_events,
                               "legal": int(mask.sum())}) + "\n")
+        if args.save_raw:
+            cv2.imwrite(os.path.join(out_dir, "raw", f"{step:04d}.png"), frame,
+                        [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if step % args.save_every == 0 or action != 0:
             cv2.imwrite(os.path.join(out_dir, f"{step:04d}.png"),
                         annotate(draw_detections(frame, det, calib), calib, state, action,
@@ -483,7 +565,8 @@ def main():
         if action != 0:
             d = L.decode_action(action)
             print(f"t={state['match_time']:5.1f} el={state['elixir']:4.1f} "
-                  f"{'PLAY' if sent else 'would play'} {state['hand'][d[0]]} -> cell {d[1]} V={value:+.2f}")
+                  f"{'PLAY' if sent else 'would play'} {state['hand'][d[0]]} -> cell {d[1]} "
+                  f"(x {L.cell_to_ego(d[1])[0]:.1f}, y {L.cell_to_ego(d[1])[1]:.1f}) V={value:+.2f}")
         step += 1
         time.sleep(max(0.0, STEP - (time.time() - tick)))
     log.close()

@@ -6,7 +6,8 @@ Plays seeded matches in the sim (s2s.c), turns the sim's visible units into
 UnitDetection objects as a perfect detector would report them (owner, position,
 health-bar fraction, card), encodes them, and compares grid channels 0-6 and entity
 features 0-8 with compute_obs_for_side(). Frames with spawned token units (no card in
-the hand set) or shields (not visible as a fraction) are skipped.
+the hand set) or shields (not visible as a fraction) are skipped. Runs for both sim
+grids: v3 (9x16) and v4 (18x32).
 """
 import ctypes
 import sys
@@ -24,12 +25,15 @@ CLASS = lambda air, tgtb, bld: "building" if bld else "air" if air else \
     "targets_buildings" if tgtb else "ground"  # noqa: E731
 
 
-def main():
+def check(grid):
     np.seterr(all="ignore")
-    lib = s2s.load(s2s.build_lib())
+    s2s.configure(grid)
+    lib = s2s.load(s2s.build_lib(grid))
+    cells = s2s.L.GRID_CELLS
     ptr = lambda a: a.ctypes.data_as(ctypes.c_void_p)  # noqa: E731
-    obs = np.zeros(1750, np.float32)
-    mask = np.zeros(577, np.uint8)
+    grid0 = 110 + s2s.NUM_CARDS                       # after the opponent card tracker
+    obs = np.zeros(s2s.OBS_SIZE, np.float32)
+    mask = np.zeros(s2s.L.NUM_ACTIONS, np.uint8)
     raw = np.zeros(s2s.MAX_UNITS * s2s.UNIT_F, np.float32)
     rng = np.random.default_rng(0)
     worst_g, worst_e, frames, units_seen = 0.0, 0.0, 0, 0
@@ -45,23 +49,27 @@ def main():
             lib.s2s_obs(env, ptr(obs), ptr(mask))
             n = lib.s2s_units(env, ptr(raw), s2s.MAX_UNITS)
             rows = raw[:n * s2s.UNIT_F].reshape(n, s2s.UNIT_F)
-            if n and (rows[:, 9] >= 40).sum() == 0 and (rows[:, 5] > 0).sum() == 0:
+            if n and (rows[:, 9] >= s2s.NUM_CARDS).sum() == 0 and (rows[:, 5] > 0).sum() == 0:
                 dets = [UnitDetection(id=i, owner="ally" if r[0] else "enemy", x=float(r[1]),
                                       y=float(r[2]), hp_frac=float(r[3] / r[4]),
                                       unit_class=CLASS(r[6], r[7], r[8]),
                                       card=ID_TO_NAME[int(r[9])]) for i, r in enumerate(rows)]
                 g, e = encode_units_to_obs(dets, [], scale=scale)
-                sim_g = obs[150:150 + 7 * 144].reshape(7, 144)
-                sim_e = obs[150 + 8 * 144:].reshape(2, 16, 14)
+                sim_g = obs[grid0:grid0 + 7 * cells].reshape(7, cells)
+                sim_e = obs[grid0 + 8 * cells:].reshape(2, 16, 14)
                 worst_g = max(worst_g, float(np.abs(g[:7] - sim_g).max()))
                 worst_e = max(worst_e, float(np.abs(e[..., :9] - sim_e[..., :9]).max()))
                 frames += 1
                 units_seen += n
             legal = np.flatnonzero(mask)
             lib.s2s_step(env, int(rng.choice(legal)) if rng.random() < 0.1 else 0)
-    print(f"{frames} frames, {units_seen} units: max grid diff {worst_g:.2e}, "
-          f"max entity diff (features 0-8) {worst_e:.2e}")
-    ok = worst_g < 1e-4 and worst_e < 1e-4
+    print(f"grid {grid[0]}x{grid[1]}: {frames} frames, {units_seen} units: max grid diff "
+          f"{worst_g:.2e}, max entity diff (features 0-8) {worst_e:.2e}")
+    return worst_g < 1e-4 and worst_e < 1e-4
+
+
+def main():
+    ok = all([check(g) for g in ((9, 16), (18, 32))])
     print("UNIT ENCODING OK" if ok else "UNIT ENCODING MISMATCH")
     return 0 if ok else 1
 

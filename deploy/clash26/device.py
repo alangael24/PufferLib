@@ -141,39 +141,51 @@ class FrameStream:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    # screenrecord stops after 180 s (Android 12 caps --time-limit at 180). A new recorder
+    # starts every ROTATE s, so two overlap for a few seconds and the frames never stop:
+    # a gap would fall back to adb screencap (~1.5 s per frame) for several policy steps.
+    ROTATE = 170.0
+
     def _run(self):
-        nbytes = self.w * self.h * 3
         while not self._stop.is_set():
-            rec = subprocess.Popen(
-                [self.dev.adb, "-s", self.dev.serial, "exec-out", "screenrecord",
-                 "--output-format=h264", f"--size={self.w}x{self.h}",
-                 f"--bit-rate={self.bit_rate}", "-"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            dec = subprocess.Popen(
-                # No -fflags nobuffer / -flags low_delay: with screenrecord's stream they
-                # make ffmpeg emit zero frames. A small probe keeps start-up short.
-                [self.ffmpeg, "-loglevel", "error", "-probesize", "65536",
-                 "-analyzeduration", "500000", "-f", "h264", "-i", "-",
-                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
-                stdin=rec.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            rec.stdout.close()  # ffmpeg owns the read end now
-            self._procs = [rec, dec]
-            try:
-                while not self._stop.is_set():
-                    buf = dec.stdout.read(nbytes)
-                    if len(buf) < nbytes:
-                        break
-                    img = np.frombuffer(buf, dtype=np.uint8).reshape(self.h, self.w, 3)
-                    with self._lock:
+            threading.Thread(target=self._pipeline, daemon=True).start()
+            self._stop.wait(self.ROTATE)
+
+    def _pipeline(self):
+        nbytes = self.w * self.h * 3
+        rec = subprocess.Popen(
+            [self.dev.adb, "-s", self.dev.serial, "exec-out", "screenrecord",
+             "--output-format=h264", f"--size={self.w}x{self.h}",
+             f"--bit-rate={self.bit_rate}", "--time-limit=180", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        dec = subprocess.Popen(
+            # No -fflags nobuffer / -flags low_delay: with screenrecord's stream they
+            # make ffmpeg emit zero frames. A small probe keeps start-up short.
+            [self.ffmpeg, "-loglevel", "error", "-probesize", "65536",
+             "-analyzeduration", "500000", "-f", "h264", "-i", "-",
+             "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+            stdin=rec.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        rec.stdout.close()  # ffmpeg owns the read end now
+        with self._lock:
+            self._procs.extend([rec, dec])
+        try:
+            while not self._stop.is_set():
+                buf = dec.stdout.read(nbytes)
+                if len(buf) < nbytes:
+                    break
+                img = np.frombuffer(buf, dtype=np.uint8).reshape(self.h, self.w, 3)
+                t = time.time()
+                with self._lock:
+                    if t >= self._t:        # two recorders overlap: keep the newest frame
                         self._frame = img
-                        self._t = time.time()
-                        self.frames += 1
-            finally:
-                for p in (rec, dec):
-                    if p.poll() is None:
-                        p.kill()
-            if not self._stop.is_set():
-                time.sleep(0.2)
+                        self._t = t
+                    self.frames += 1
+        finally:
+            for p in (rec, dec):
+                if p.poll() is None:
+                    p.kill()
+            with self._lock:
+                self._procs = [q for q in self._procs if q not in (rec, dec)]
 
     def latest(self, max_age=1.0):
         """(frame BGR at stream size, capture time).
@@ -201,7 +213,9 @@ class FrameStream:
 
     def close(self):
         self._stop.set()
-        for p in self._procs:
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
             if p.poll() is None:
                 p.kill()
         self._thread.join(timeout=2)

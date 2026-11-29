@@ -51,6 +51,9 @@ __device__ static const float OSRS_ITEM_OBS_TABLE_DEV
 #ifdef PUFFER_CRAFTAX
 #include "../ocean/craftax/craftax.cu"
 #endif
+#ifdef PUFFER_CLASH26
+#include "../ocean/clash26/clash26.cu"
+#endif
 
 // Override encoder vtable when this env has a custom net. No-op otherwise.
 static void create_custom_encoder(Encoder* enc) {
@@ -58,6 +61,8 @@ static void create_custom_encoder(Encoder* enc) {
     create_nethack_encoder(enc);
 #elif defined(PUFFER_CRAFTAX)
     create_craftax_encoder(enc);
+#elif defined(PUFFER_CLASH26)
+    create_clash26_encoder(enc);
 #elif defined(PUFFER_NMMO3)
 #ifdef N3_ATTN
     create_nmmo3_attn_encoder(enc);
@@ -86,6 +91,8 @@ static void create_custom_encoder(Encoder* enc) {
 static void create_custom_decoder(Decoder* dec) {
 #ifdef PUFFER_NETHACK
     create_nethack_decoder(dec);
+#elif defined(PUFFER_CLASH26)
+    create_clash26_decoder(dec);
 #else
     (void)dec;
 #endif

@@ -51,6 +51,29 @@ def _runs(mask_cols, min_val=1):
 
 # ----------------------------------------------------------------------------- elixir
 
+def elixir_bar_visible(frame, hsv=None):
+    """The battle elixir bar is on screen: its band is navy (empty), pink (full), translucent
+    pink (filling) or white (flash) across most of its width. read_elixir() returns 0 when
+    the bar is absent, so it cannot tell a menu from an empty bar (2026-11-29: a menu with
+    white numbers top-right read as a battle)."""
+    hsv = _hsv(frame) if hsv is None else hsv
+    h, w = frame.shape[:2]
+    x0, x1, yf = ELIXIR_BAR
+    y = int(yf * h)
+    k = h / 1000.0
+    best = 0.0
+    # The "Elixir bar is full!" banner covers the middle rows: take the best row band.
+    for dy in range(-int(6 * k), int(6 * k) + 1, max(1, int(2 * k))):
+        band = hsv[y + dy - 1:y + dy + 2, int(x0 * w):int(x1 * w)]
+        hue, sat, val = band[..., 0], band[..., 1], band[..., 2]
+        navy = (hue > 100) & (hue < 125) & (sat > 150) & (val > 60) & (val < 200)
+        pink = (hue > 135) & (hue < 172) & (sat > 60) & (val > 140)
+        filling = (hue > 100) & (hue < 135) & (sat < 225) & (val > 140)
+        white = (sat < 70) & (val > 200)
+        best = max(best, float(((navy | pink | filling | white).mean(0) > 0.5).mean()))
+    return best > 0.8
+
+
 def read_elixir(frame, hsv=None):
     """Elixir as a float in [0, 10] from the right end of the pink fill (incl. the
     lighter, still-filling segment)."""
@@ -63,18 +86,39 @@ def read_elixir(frame, hsv=None):
     cols = np.flatnonzero(pink.mean(0) > 0.5)
     if len(cols) == 0:
         return 0.0
-    return float(np.clip((cols.max() + 1) / band.shape[1] * 10.0, 0.0, 10.0))
+    end = cols.max() + 1
+    # The segment still filling is a translucent pink over the navy background (hue ~110,
+    # sat ~180, val ~160; the empty bar is hue ~107, sat 255, val ~125). Counting only the
+    # solid pink read whole units (90 % of readings were x.0 / x.1), so elixir lagged by up
+    # to one unit = 2.8 s at single elixir (2026-11-28).
+    hue, sat, val = band[..., 0], band[..., 1], band[..., 2]
+    filling = ((hue > 100) & (hue < 135) & (sat < 225) & (val > 140)).mean(0) > 0.5
+    while end < band.shape[1] and filling[end]:
+        end += 1
+    return float(np.clip(end / band.shape[1] * 10.0, 0.0, 10.0))
 
 
 # ----------------------------------------------------------------------------- timer
 
-def timer_digit_crops(frame, hsv=None):
-    """Binary digit images of the timer, left to right, colon removed. None if unreadable."""
+def timer_digit_crops(frame, hsv=None, allow_red=False):
+    """Binary digit images of the timer, left to right, colon removed. None if unreadable.
+    The digits are white, and turn red in the last 30 s of regulation and of overtime (on a
+    pink box in overtime). The digit templates are white-only, so red digits are only used
+    (allow_red) to tell that the battle timer is on screen, not to read its value."""
     hsv = _hsv(frame) if hsv is None else hsv
     h, w = frame.shape[:2]
     y0, y1, x0, x1 = TIMER_ROI
     roi = hsv[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
     white = (roi[..., 2] > 200) & (roi[..., 1] < 70)
+    out = _digit_blobs(white, w)
+    if out is None and allow_red:
+        hue, sat, val = roi[..., 0], roi[..., 1], roi[..., 2]
+        red = ((hue < 8) | (hue > 170)) & (sat > 170) & (val > 170)
+        out = _digit_blobs(red, w)
+    return out
+
+
+def _digit_blobs(white, w):
     k = w / 450.0                      # sizes below are for 450-px-wide frames
     digits = []
     for a, b in _runs(white.sum(0), min_val=int(k)):
@@ -104,6 +148,10 @@ class DigitReader:
             out.append(int(self.labels[np.argmin(d)]))
         return out
 
+    def timer_visible(self, frame, hsv=None):
+        """The battle timer is on screen (white or red digits)."""
+        return timer_digit_crops(frame, hsv, allow_red=True) is not None
+
     def seconds_left(self, frame, hsv=None):
         crops = timer_digit_crops(frame, hsv)
         if crops is None:
@@ -118,9 +166,23 @@ class DigitReader:
 
 # ----------------------------------------------------------------------------- towers
 
+def _empty_bar(hue, sat, val, ours):
+    """True when the band is a princess bar's empty part along its whole length: navy on
+    our bars, dark maroon on the enemy's. Grass, path and rubble have other hues."""
+    if ours:
+        empty = (hue > 100) & (hue < 125) & (sat > 70) & (sat < 180) & (val > 70) & (val < 150)
+    else:
+        empty = ((hue > 155) | (hue < 5)) & (sat > 70) & (sat < 170) & (val > 60) & (val < 140)
+    col = empty.mean(0) > 0.5
+    n = col.size
+    # Skip the crown edge on the left and the rounded cap on the right.
+    return col[2:int(0.95 * n)].mean() > 0.85
+
+
 def read_tower_bars(frame, hsv=None):
     """Per tower: HP fraction in [0, 1] from where the coloured fill ends, or None when
-    no HP bar is visible (not shown, destroyed, or covered)."""
+    no HP bar is visible (not shown, destroyed, or covered). 0.0 means a princess bar is
+    drawn with no visible fill (alive with a few HP left)."""
     hsv = _hsv(frame) if hsv is None else hsv
     h, w = frame.shape[:2]
     out = []
@@ -139,7 +201,12 @@ def read_tower_bars(frame, hsv=None):
         fcol = np.flatnonzero(col)
         # A real bar starts filled at its left end (HP > 0) and is a long run.
         if len(fcol) < 2 or fcol.min() > 0.25 * n:
-            out.append(None)
+            # Under ~3 % HP the fill is a 1-2 px sliver hidden by the bar's rounded cap, but
+            # the empty bar is still drawn; a destroyed tower shows no bar at all. Reading
+            # that as "no bar" marked a 46 HP enemy tower destroyed 2 s before overtime
+            # (2026-11-28). An empty princess bar reads 0.0; TowerTracker decides whether to
+            # trust it (the dimmed match intro also looks like an empty bar).
+            out.append(0.0 if i not in (2, 5) and _empty_bar(hue, sat, val, i < 3) else None)
             continue
         # The fill is one run from its start. The HP number is drawn over the bar in white,
         # so white columns bridge the run; any other gap wider than 4 px ends it.
@@ -162,12 +229,20 @@ def read_tower_bars(frame, hsv=None):
         if end + 1 < 0.95 * n and rv.size and np.mean(empty) < 0.5:
             out.append(None)
             continue
+        # Grass has the same brightness as a bar's empty part but it is green: an enemy
+        # troop's red level badge over a sleeping King (no bar yet) read as a 16 % bar, and
+        # HP never goes back up, so the King stayed at 25 % for the whole match (2026-11-28).
+        rh, rs = hue[:, end + 1:], sat[:, end + 1:]
+        if end + 1 < 0.95 * n and rv.size and np.mean((rh > 30) & (rh < 85) & (rs > 60)) > 0.3:
+            out.append(None)
+            continue
+        # The ROIs span the bar itself, so the fill fraction is the HP fraction: on 19 damaged
+        # princess bars with the HP number on screen it is within 1.2 % on average (4 % at
+        # worst). An older linear fix (1.205 * frac - 0.205, for an ROI that started under the
+        # crown) read a 211 HP tower (12 %) as 1 % and a 734 HP one as 30 %; in overtime the
+        # policy then fought for an enemy tower it thought was nearly dead (2026-11-29).
+        # A visible bar means the tower is alive, so it reads at least 1 %.
         frac = (end + 1) / n
-        # Princess ROIs start under the crown icon and the fill has a rounded cap; this linear
-        # fix was fitted to on-screen numbers. King ROIs start at the bar itself. A visible
-        # bar means the tower is alive, so it reads at least 1 %.
-        if i not in (2, 5):
-            frac = 1.205 * frac - 0.205
         out.append(float(np.clip(frac, 0.01, 1.0)))
     return out
 
@@ -200,6 +275,11 @@ class TowerTracker:
 
     def update(self, bars):
         for i, v in enumerate(bars):
+            if v == 0.0:
+                # An empty bar is a tower with a few HP left, but only once its HP is already
+                # low: at full HP it is the dimmed intro screen, and it never revives a
+                # tower counted destroyed.
+                v = 0.01 if self.alive[i] and self.hp[i] < self.low_hp else None
             if v is not None and v > self.hp[i] + 0.15:
                 self.higher[i].append(v)
                 need = self.undo_frames if self.alive[i] else self.undo_frames // 2

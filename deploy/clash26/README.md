@@ -32,8 +32,10 @@ ffmpeg must not get `-fflags nobuffer -flags low_delay`: with them it decodes no
 | File | What it does |
 |---|---|
 | `perception.py` | Elixir (end of the pink fill), timer (digit templates), tower HP bars, hand + next cards (HOG-style templates; works on grey "not enough elixir" cards too). |
-| `obs.py` | Builds the 1750-float observation and 577-action mask like `compute_obs_for_side` / `compute_action_mask`. |
-| `test_obs.py` + `obs_dump.c` | Compares `obs.py` with the sim on constructed states (all modelled indices and the mask match). |
+| `obs.py` | Builds the observation and flat action mask like `compute_obs_for_side` / `compute_action_mask`, on the grid `layout.set_grid()` picks: 9×16 cells of 2×2 tiles up to v3 (1755 floats, 577 actions), 18×32 single tiles from v4 (5211 floats, 2305 actions). |
+| `policy.py` | NumPy ports of the CPU forward passes. `load_policy()` tells the version by file size: v2 linear encoder, v3 9×16 U-Net, v4 18×32 3-scale U-Net with a card head and a per-card tile pointer. Each policy has `.grid`; `act()` always returns the flat action (0 = wait, 1 + slot × cells + cell). |
+| `sim_v3/clash26.h` | The v3 sim (9×16 grid), kept so `s2s.py` / `matchup_sweep.py` can still evaluate v3 checkpoints now that `ocean/clash26/clash26.h` is v4. `s2s.build_lib(grid)` compiles against the right one. |
+| `test_obs.py` + `obs_dump.c` | Compares `obs.py` with the sim on constructed states, for both the v3 and v4 sims (all modelled indices and the mask match). |
 | `specs.json` (`gen_specs.sh`, `dump_specs.c`) | Card specs, semantic features and meta decks exported from `clash26.h`. |
 | `play.py` | The loop: `--dry` decides only, `--live` also swipes (only on a battle screen). Samples the policy by default. After each play it applies the play to the perceived state for 1.25 s (elixir minus cost, slot refilled with "next"), because the screen shows it ~0.5-1 s late and the policy would otherwise repeat it. |
 | `nav.py` | Detects results / trophy road / menu / rate dialog / battle and starts a Training Camp match. |

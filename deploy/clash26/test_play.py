@@ -27,9 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import layout as L  # noqa: E402
 from device import Device  # noqa: E402
-from obs import CARD_IDS, GRID_CELLS, NUM_ACTIONS, ObsBuilder, OpponentTracker  # noqa: E402
+from obs import CARD_IDS, ObsBuilder, OpponentTracker  # noqa: E402
 from play import AllyCards, PlayCorrection  # noqa: E402
-from units import NON_SIM_CARD_SPECS, SpellDetection, UnitDetection, encode_units_to_obs  # noqa: E402
+from units import SpellDetection, UnitDetection, encode_units_to_obs  # noqa: E402
 
 
 def _make_state(t=30.0, elixir=9.0, hand=None, nxt="fireball"):
@@ -65,7 +65,6 @@ def test_play_correction_confirm_and_slot_lock():
     corr = PlayCorrection(builder.cards)
 
     st = _make_state(t=30.0, elixir=9.0)
-    perc = {"elixir": 9.0, "hand": list(st["hand"]), "next": st["next"]}
     # Send archers (slot 2, cost 3) at wall=10.0
     corr.note(10.0, st, slot=2, cell=41, perceived_elixir=9.0)
     builder.note_play(30.0, 41)
@@ -89,8 +88,8 @@ def test_play_correction_confirm_and_slot_lock():
     st2 = corr.apply(10.50, st2)
     _, mask2 = builder.build(st2)
     mask2 = corr.mask_pending(10.50, mask2, perc2["hand"])
-    assert not mask2[1 + 2 * GRID_CELLS:1 + 3 * GRID_CELLS].any(), "Unrefilled slot 2 must stay masked!"
-    assert mask2[1 + 0 * GRID_CELLS:1 + 1 * GRID_CELLS].any(), "Other affordable slots should be playable!"
+    assert not mask2[1 + 2 * L.GRID_CELLS:1 + 3 * L.GRID_CELLS].any(), "Unrefilled slot 2 must stay masked!"
+    assert mask2[1 + 0 * L.GRID_CELLS:1 + 1 * L.GRID_CELLS].any(), "Other affordable slots should be playable!"
 
     # At wall=10.75: game registers play! Elixir drops to 6.2 and hand[2] switches to fireball
     perc3 = {"elixir": 6.2, "hand": ["giant", "valkyrie", "fireball", "arrows"], "next": "minions"}
@@ -104,7 +103,7 @@ def test_play_correction_confirm_and_slot_lock():
     st4 = corr.apply(11.05, st4)
     _, mask4 = builder.build(st4)
     mask4 = corr.mask_pending(11.05, mask4, perc3["hand"])
-    assert mask4[1 + 2 * GRID_CELLS:1 + 3 * GRID_CELLS].any(), "Refilled slot 2 should unlock after settle!"
+    assert mask4[1 + 2 * L.GRID_CELLS:1 + 3 * L.GRID_CELLS].any(), "Refilled slot 2 should unlock after settle!"
     assert len(corr.plays) == 0, f"Settled confirmed play should retire, got {corr.plays}"
     print("[PASS] PlayCorrection confirm, MIN_PLAY_GAP, and per-slot refill lock")
 
@@ -144,7 +143,7 @@ def test_play_correction_drop_rollback():
     obs_after, mask_after = builder.build(st_after)
     mask_after = corr.mask_pending(21.50, mask_after, perc_end["hand"])
     assert obs_after[13] == 0.0, "Pending count feature in obs must be 0 after rollback"
-    assert mask_after[1 + 2 * GRID_CELLS:1 + 3 * GRID_CELLS].any(), "Slot 2 must unlock immediately after rollback"
+    assert mask_after[1 + 2 * L.GRID_CELLS:1 + 3 * L.GRID_CELLS].any(), "Slot 2 must unlock immediately after rollback"
     print("[PASS] PlayCorrection drop detection and full rollback (elixir, hand, ObsBuilder, AllyCards)")
 
 
@@ -219,6 +218,29 @@ def test_s2s_compat():
     print("[PASS] s2s.py legacy PlayCorrection API compatibility")
 
 
+def test_ally_cards_unit_cap_and_birth():
+    """One Giant play names one track, and tracks seen before a play are not renamed by it
+    (Training Camp 2026-11-28: one Giant play turned five nearby ally tracks into giants)."""
+    from units import UnitDetection
+    ally = AllyCards(deck=["giant", "archers", "skeletons"], counts={"giant": 1, "archers": 2})
+    old = UnitDetection(id=1, owner="ally", x=15.0, y=13.0, hp_frac=1.0, unit_class="ground")
+    ally.apply(9.0, [old])                         # already on the board before the play
+    cell = 7 * L.GRID_X + 7 if L.GRID_X == 9 else 14 * L.GRID_X + 14   # ego (15, 15)
+    ally.note(10.0, "giant", cell)
+    new = [UnitDetection(id=10 + k, owner="ally", x=14.5 + 0.3 * k, y=14.5, hp_frac=1.0,
+                         unit_class="ground") for k in range(5)]
+    out = ally.apply(11.0, [old] + new)
+    giants = [u.id for u in out if u.card == "giant"]
+    assert giants == [10], f"one Giant play must name exactly one new track, got {giants}"
+    assert out[0].card is None, "a track seen before the play must not take its name"
+    ally.note(12.0, "archers", cell)
+    two = [UnitDetection(id=20 + k, owner="ally", x=14.5, y=14.5 + 0.2 * k, hp_frac=1.0,
+                         unit_class="ground") for k in range(3)]
+    out = ally.apply(12.5, two)
+    assert sum(u.card == "archers" for u in out) == 2, [u.card for u in out]
+    print("[PASS] AllyCards names at most the card's unit count, only tracks born after the play")
+
+
 def test_replay_recorded_matches():
     builder = ObsBuilder(deck_id=9)
     out_dir = os.path.join(HERE, "out")
@@ -239,9 +261,9 @@ def test_replay_recorded_matches():
             corr.reconcile(w, mt, perc)
             if r.get("sent"):
                 slot, cell = L.decode_action(r["action"])
-                mask = np.ones(NUM_ACTIONS, dtype=bool)
+                mask = np.ones(L.NUM_ACTIONS, dtype=bool)
                 corr.mask_pending(w, mask, perc["hand"])
-                if not mask[1 + slot * GRID_CELLS + cell]:
+                if not mask[1 + slot * L.GRID_CELLS + cell]:
                     blocked_double += 1
                 # Replay the recorded play as sent so reconcile tracks whether it entered
                 st_r = {"match_time": mt, "elixir": float(r["elixir"]),
@@ -307,7 +329,7 @@ def test_opponent_tracker_and_nonsim_encoding():
     opp.update(9.25, [u_tomb, flick], [])
     assert not opp.opp_revealed[CARD_IDS["giant"]], "1-frame flicker must not lock into OpponentTracker!"
 
-    # At t=11.0s: 5 Barbarians (non-sim card, cost 5, proxy=knight) drop together -> deducts 5 ONCE!
+    # At t=11.0s: 5 Barbarians (sim card since the 45-card version, cost 5) drop together -> deducts 5 ONCE!
     barbs = [
         UnitDetection(id=10 + k, owner="enemy", x=3.5 + 0.3 * k, y=20.0, hp_frac=1.0, unit_class="ground", card="barbarians")
         for k in range(5)
@@ -316,8 +338,8 @@ def test_opponent_tracker_and_nonsim_encoding():
     el_before_barbs = min(10.0, s2["belief_hi"] + (10.0 / 28.0) * 2.0)
     s3 = opp.update(11.0, [u_tomb] + barbs, [])
     assert abs(s3["belief_hi"] - (el_before_barbs - 5.0)) < 0.08, (s3["belief_hi"], el_before_barbs)
-    assert s3["rev_cnt"] == 2 and s3["revealed"][CARD_IDS["knight"]], s3
-    assert s3["cycle_dist"][CARD_IDS["tombstone"]] == 3 and s3["cycle_dist"][CARD_IDS["knight"]] == 4
+    assert s3["rev_cnt"] == 2 and s3["revealed"][CARD_IDS["barbarians"]], s3
+    assert s3["cycle_dist"][CARD_IDS["tombstone"]] == 3 and s3["cycle_dist"][CARD_IDS["barbarians"]] == 4
 
     # At t=13.0s: Enemy Fireball spell detected across 3 frames -> deducts 4 ONCE!
     fb = SpellDetection(spell="fireball", owner="enemy", x=4.0, y=7.0, phase="impact")
@@ -345,6 +367,95 @@ def test_opponent_tracker_and_nonsim_encoding():
           f"(skel={g_skel.sum():.3f} < barb={g_barb.sum():.3f} < giant={g_giant.sum():.3f})")
 
 
+def test_opponent_tracker_reidentification():
+    """A troop the detector loses (e.g. behind a princess tower) and picks up again under a
+    new track id must not count as a second play; neither must a troop first seen deep in
+    our half or one the opponent could not have afforded."""
+    from units import UnitDetection
+    opp = OpponentTracker()
+    opp.update(0.0, [], [])
+    mk = UnitDetection(id=1, owner="enemy", x=9.0, y=30.0, hp_frac=1.0, unit_class="ground",
+                       card="musketeer")
+    opp.update(10.0, [mk], [])
+    s1 = opp.update(10.5, [mk], [])
+    assert abs(s1["belief_hi"] - 5.75) < 0.05, s1             # 6 + 10.5/2.8 - 4
+    # Lost at (11, 27.5) at t=11.5, back as track 2 at (12.5, 26) at t=13.0.
+    lost = UnitDetection(id=1, owner="enemy", x=11.0, y=27.5, hp_frac=1.0, unit_class="ground",
+                         card="musketeer")
+    opp.update(11.5, [lost], [])
+    back = UnitDetection(id=2, owner="enemy", x=12.5, y=26.0, hp_frac=1.0, unit_class="ground",
+                         card="musketeer")
+    opp.update(13.0, [back], [])
+    s2 = opp.update(13.25, [back], [])
+    assert abs(s2["belief_hi"] - (s1["belief_hi"] + 2.75 / 2.8)) < 0.05, (s1, s2)
+    assert opp.play_count == 1
+    # A knight first seen at y=6 (our half, no pocket) is a late detection, not a play.
+    late = UnitDetection(id=3, owner="enemy", x=4.0, y=6.0, hp_frac=1.0, unit_class="ground",
+                         card="knight")
+    opp.update(13.5, [late], [])
+    opp.update(13.75, [late], [])
+    assert opp.play_count == 1 and not opp.opp_revealed[CARD_IDS["knight"]]
+    # A new Musketeer far away is a real second play.
+    mk2 = UnitDetection(id=4, owner="enemy", x=3.0, y=20.0, hp_frac=1.0, unit_class="ground",
+                        card="musketeer")
+    opp.update(20.0, [mk2], [])
+    opp.update(20.25, [mk2], [])
+    assert opp.play_count == 2
+    print("[PASS] OpponentTracker re-identification (lost tracks, late detections)")
+
+
+def test_tower_tracker_near_dead_bar():
+    """A princess bar with a few HP left has no visible fill. It must keep the tower alive
+    once its HP is already low, and must not drop a full-HP tower (dimmed match intro)."""
+    import perception as P
+    t = P.TowerTracker()
+    full = [1.0] * 6
+    # Full-HP enemy right tower: empty-looking bars (intro) are treated as missing, briefly.
+    for _ in range(4):
+        t.update(full[:4] + [0.0, 1.0])
+    assert t.alive[4] and t.hp[4] == 1.0
+    # HP falls to the last fill reading, then only the empty bar is seen for a long time.
+    for v in (0.6, 0.6, 0.2, 0.2, 0.01, 0.01):
+        t.update(full[:4] + [v, 1.0])
+    for _ in range(200):
+        t.update(full[:4] + [0.0, 1.0])
+    assert t.alive[4] and abs(t.hp[4] - 0.01) < 1e-6
+    # The bar disappears for good: destroyed.
+    for _ in range(t.miss_frames):
+        t.update(full[:4] + [None, 1.0])
+    assert not t.alive[4]
+    # An empty bar never revives a destroyed tower.
+    for _ in range(20):
+        t.update(full[:4] + [0.0, 1.0])
+    assert not t.alive[4]
+    # Real frame (2026-11-28): enemy right tower at 46 HP, fill hidden by the bar's cap.
+    path = os.path.join(HERE, "out", "play_200352", "raw", "0670.png")
+    if os.path.exists(path):
+        import cv2
+        assert P.read_tower_bars(cv2.imread(path))[4] == 0.0
+    print("[PASS] TowerTracker keeps a near-dead tower alive")
+
+
+def test_tower_bar_matches_hp_number():
+    """Princess bar fill = HP fraction. Real frames with the HP number on screen (towers
+    1750 HP): the old 1.205 * frac - 0.205 fix read 211 HP as 1 % (2026-11-29)."""
+    import perception as P
+    import cv2
+    cases = [("play_200846", 950, 0, 301), ("play_200846", 625, 0, 914),
+             ("play_201921", 1125, 1, 154), ("play_201921", 725, 1, 768),
+             ("play_200846", 1150, 3, 753), ("play_200352", 650, 4, 129),
+             ("play_153421", 826, 4, 734), ("play_153421", 840, 4, 211)]
+    n = 0
+    for run, step, i, hp in cases:
+        path = os.path.join(HERE, "out", run, "raw", "%04d.png" % step)
+        if not os.path.exists(path):
+            continue
+        r = P.read_tower_bars(cv2.imread(path))[i]
+        assert r is not None and abs(r - hp / 1750) < 0.035, (run, step, i, hp, r)
+        n += 1
+    print(f"[PASS] Tower bars match the on-screen HP number ({n} frames)")
+
+
 def main():
     test_device_tap_play()
     test_play_correction_confirm_and_slot_lock()
@@ -352,9 +463,13 @@ def main():
     test_staggered_multi_slot_no_cross_confirm()
     test_no_false_confirm_on_double_elixir_clock_jump()
     test_ally_cards_priority_and_class_sync()
+    test_ally_cards_unit_cap_and_birth()
     test_opponent_tracker_and_nonsim_encoding()
+    test_opponent_tracker_reidentification()
     test_s2s_compat()
     test_replay_recorded_matches()
+    test_tower_tracker_near_dead_bar()
+    test_tower_bar_matches_hp_number()
     print("\nALL PLAY EXECUTION TESTS PASSED!")
 
 

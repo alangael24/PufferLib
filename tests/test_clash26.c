@@ -5,22 +5,114 @@
 #include <time.h>
 #include "clash26.h"
 
-static int pick_random_legal(const unsigned char* mask, unsigned int* rng) {
-    int legal[NUM_ACTIONS];
-    int n = 0;
-    for (int a = 0; a < NUM_ACTIONS; a++) {
-        if (mask[a]) {
-            legal[n++] = a;
+static void pick_random_legal(const unsigned char* mask, unsigned int* rng, float* out_act) {
+    int legal_c[CARD_ACT_N];
+    int nc = 0;
+    for (int c = 0; c < CARD_ACT_N; c++) {
+        if (mask[c]) {
+            legal_c[nc++] = c;
         }
     }
-    assert(n > 0);
-    return legal[rand_r(rng) % (unsigned int)n];
+    assert(nc > 0);
+    int card_act = legal_c[rand_r(rng) % (unsigned int)nc];
+    int tile_act = 0;
+    if (card_act > 0 && card_act <= HAND_N) {   // CARD_ACT_ABILITY takes no tile
+        unsigned char bit = (unsigned char)(1u << (card_act - 1));
+        int legal_t[GRID_CELLS];
+        int nt = 0;
+        for (int t = 0; t < GRID_CELLS; t++) {
+            if (mask[CARD_ACT_N + t] & bit) {
+                legal_t[nt++] = t;
+            }
+        }
+        assert(nt > 0);
+        tile_act = legal_t[rand_r(rng) % (unsigned int)nt];
+    }
+    out_act[0] = (float)card_act;
+    out_act[1] = (float)tile_act;
+}
+
+// Procedural decks, randomized levels, focus side and deploy-delay jitter (fine-tune DR).
+static void test_domain_randomization(void) {
+    obs_t obs[2][OBS_SIZE];
+    unsigned char mask[2][MASK_SIZE];
+    float act[2][NUM_ATNS] = {{0, 0}, {0, 0}};
+    float rew[2] = {0, 0}, term[2] = {0, 0};
+    Dict kw = {0};
+    dict_set(&kw, "num_agents", 2);
+    dict_set(&kw, "num_bots", 0);
+    dict_set(&kw, "bot_policy", 3);
+    dict_set(&kw, "deploy_delay", 1.0f);
+    dict_set(&kw, "deploy_delay_min", 0.85f);
+    dict_set(&kw, "deploy_delay_max", 1.35f);
+    dict_set(&kw, "p0_deck", -1);
+    dict_set(&kw, "p1_deck", -1);
+    dict_set(&kw, "p0_level", -3);
+    dict_set(&kw, "p1_level", -3);
+    dict_set(&kw, "hog26_bias", 1.0f);
+    dict_set(&kw, "focus_deck", DECK_GIANTBEAT);
+    dict_set(&kw, "focus_side", 1);
+    dict_set(&kw, "focus_opp_level", -4);
+    dict_set(&kw, "proc_deck_frac", 1.0f);
+    Env env;
+    memset(&env, 0, sizeof(env));
+    env.rng = 7;
+    puf_init(&env, &kw);
+    for (int i = 0; i < 2; i++) {
+        env.agents[i].observations = obs[i];
+        env.agents[i].actions = act[i];
+        env.agents[i].rewards = &rew[i];
+        env.agents[i].terminals = &term[i];
+        env.agents[i].action_mask = mask[i];
+    }
+    int distinct = 0;
+    int8_t prev[DECK_N] = {0};
+    for (int m = 0; m < 400; m++) {
+        puf_reset(&env);
+        // focus_side = 1: side 1 always GIANTBEAT at the user's levels (Tw 4), side 0 procedural.
+        assert(env.sides[1].deck_id == DECK_GIANTBEAT && env.sides[1].tower_level == 4);
+        assert(env.sides[0].deck_id == DECK_PROC);
+        assert(env.sides[0].tower_level >= 3 && env.sides[0].tower_level <= 6);
+        const int8_t* d = env.sides[0].deck;
+        int win = 0, spells = 0, aa = 0, tank = 0, cyc = 0;
+        for (int i = 0; i < DECK_N; i++) {
+            assert(d[i] >= 0 && d[i] < NUM_CARDS);
+            for (int j = 0; j < i; j++) assert(d[i] != d[j]);
+            uint32_t f = CARDS[d[i]].flags;
+            int w = c26_is_wincon(d[i]);
+            win += w;
+            spells += (f & F_SPELL) && !w;
+            aa += !(f & F_SPELL) && !w && (f & F_ATK_AIR);
+            for (int k = 0; k < C26_N_TANKISH; k++) tank += (C26_TANKISH[k] == d[i]);
+            cyc += !(f & F_SPELL) && !w && CARDS[d[i]].cost <= 2.0f;
+        }
+        assert(win >= 1 && win <= 2 && spells >= 1 && spells <= 2 && aa >= 1 && tank >= 1 && cyc >= 1);
+        if (memcmp(prev, d, DECK_N) != 0) distinct++;
+        memcpy(prev, d, DECK_N);
+        for (int s = 0; s < 2; s++) {
+            assert(env.side_delay[s] >= 0.85f - 1e-4f && env.side_delay[s] <= 1.35f + 1e-4f);
+        }
+    }
+    assert(distinct > 300);
+    // Full random matches with procedural decks run clean.
+    unsigned int rng = 11;
+    int games = 0;
+    for (int step = 0; step < 6000; step++) {
+        pick_random_legal(mask[0], &rng, act[0]);
+        pick_random_legal(mask[1], &rng, act[1]);
+        puf_step(&env);
+        games += term[0] > 0.5f;
+    }
+    assert(games >= 3 && env.invalids == 0);
+    printf("Domain randomization verified (procedural decks valid, %d/400 distinct, DR levels Tw 3..6, "
+        "focus side pinned, deploy delay 0.85-1.35 s, %d random games)\n", distinct, games);
 }
 
 int main(void) {
     obs_t obs[2][OBS_SIZE];
-    unsigned char mask[2][NUM_ACTIONS];
-    float act[2] = {0, 0}, rew[2] = {0, 0}, term[2] = {0, 0};
+    unsigned char mask[2][MASK_SIZE];
+    float act[2][NUM_ATNS] = {{0, 0}, {0, 0}};
+    float rew[2] = {0, 0}, term[2] = {0, 0};
 
     Dict kw = {0};
     dict_set(&kw, "num_agents", 2);
@@ -37,19 +129,21 @@ int main(void) {
     puf_init(&env, &kw);
     for (int i = 0; i < 2; i++) {
         env.agents[i].observations = obs[i];
-        env.agents[i].actions = &act[i];
+        env.agents[i].actions = act[i];
         env.agents[i].rewards = &rew[i];
         env.agents[i].terminals = &term[i];
         env.agents[i].action_mask = mask[i];
     }
     puf_reset(&env);
 
-    // 1. Verify decks, starting elixir (6.0), OBS_SIZE=1750, ACT=577
+    // 1. Verify decks, starting elixir (6.0), OBS_SIZE=5327, MASK_SIZE=582 (6 + 576 1x1 tiles!)
     assert(env.sides[0].deck_id == DECK_HOG26);
     assert(env.sides[1].deck_id == DECK_LAVALOON);
     assert(fabsf(env.sides[0].elixir - 6.0f) < 1e-4f);
-    printf("init multi-deck (HOG26 vs LAVALOON) verified (OBS_SIZE=%d, ACT=%d, CARDS=%d, DECKS=%d)\n",
-        OBS_SIZE, NUM_ACTIONS, NUM_CARDS, NUM_DECKS);
+    assert(GRID_X == 18 && GRID_Y == 32 && GRID_CELLS == 576);
+    assert(OBS_SIZE == 5327 && MASK_SIZE == 582 && NUM_ATNS == 2 && NUM_CARDS == 109);
+    printf("init multi-deck 1x1-tile (HOG26 vs LAVALOON) verified (OBS_SIZE=%d, MASK=%d, GRID=%dx%d, CARDS=%d, DECKS=%d)\n",
+        OBS_SIZE, MASK_SIZE, GRID_X, GRID_Y, NUM_CARDS, NUM_DECKS);
 
     // 2. Air vs Ground immunity: Ground-only Knight/Cannon/Log CANNOT hit Balloon; Musketeer CAN!
     reset_match(&env);
@@ -60,8 +154,8 @@ int main(void) {
     env.units[1].deploy_timer = 0.0f;
     env.units[2].deploy_timer = 0.0f;
     spawn_log_wave(&env, 0, 9.0f, 10.0f);
-    act[0] = 0.0f;
-    act[1] = 0.0f;
+    act[0][0] = 0.0f; act[0][1] = 0.0f;
+    act[1][0] = 0.0f; act[1][1] = 0.0f;
     // Keep Blue towers far/disabled so only Knight/Cannon/Log interact
     env.sides[0].towers[0].active = 0;
     env.sides[0].towers[1].active = 0;
@@ -124,8 +218,8 @@ int main(void) {
     reset_match(&env);
     spawn_unit(&env, 0, CARD_TESLA, 9.0f, 12.0f);
     env.units[0].deploy_timer = 0.0f;
-    act[0] = 0.0f;
-    act[1] = 0.0f;
+    act[0][0] = 0.0f; act[0][1] = 0.0f;
+    act[1][0] = 0.0f; act[1][1] = 0.0f;
     puf_step(&env); // No enemies in range -> Tesla hides underground!
     assert(env.units[0].hidden == 1);
     float tesla_hp = env.units[0].hp;
@@ -161,14 +255,14 @@ int main(void) {
         env.rng = 200 + (unsigned int)d;
         puf_init(&env, &kw);
         env.agents[0].observations = obs[0];
-        env.agents[0].actions = &act[0];
+        env.agents[0].actions = act[0];
         env.agents[0].rewards = &rew[0];
         env.agents[0].terminals = &term[0];
         env.agents[0].action_mask = mask[0];
         puf_reset(&env);
         unsigned int prng = 500 + (unsigned int)d;
         while (env.log.n < 3.0f) {
-            act[0] = (float)pick_random_legal(mask[0], &prng);
+            pick_random_legal(mask[0], &prng, act[0]);
             puf_step(&env);
         }
         assert(env.log.invalids == 0.0f);
@@ -185,7 +279,7 @@ int main(void) {
     env.rng = 321;
     puf_init(&env, &kw);
     env.agents[0].observations = obs[0];
-    env.agents[0].actions = &act[0];
+    env.agents[0].actions = act[0];
     env.agents[0].rewards = &rew[0];
     env.agents[0].terminals = &term[0];
     env.agents[0].action_mask = mask[0];
@@ -218,16 +312,26 @@ int main(void) {
         spawn_unit(&env, 0, CARD_CANNON, 9.0f, 11.0f);
         spawn_unit(&env, 1, CARD_TESLA, 9.0f, 21.0f);
         for (int ow = 0; ow < 2; ow++) {
-            unsigned char fast_m[NUM_ACTIONS];
+            unsigned char fast_m[MASK_SIZE];
             compute_action_mask(&env, ow, fast_m);
             assert(fast_m[0] == 1);
             for (int s = 0; s < HAND_N; s++) {
                 int cid = env.sides[ow].deck[s];
+                unsigned char bit = (unsigned char)(1u << s);
+                int any_ref = 0;
                 for (int c = 0; c < GRID_CELLS; c++) {
                     int ref = (env.sides[ow].elixir + 1e-4f >= CARDS[cid].cost)
                         && cell_legal_for_card(&env, ow, cid, c);
-                    assert((int)fast_m[1 + s * GRID_CELLS + c] == ref);
+                    if (ref) any_ref = 1;
+                    int got = (fast_m[CARD_ACT_N + c] & bit) ? 1 : 0;
+                    assert(got == ref);
+                    // Non-anywhere cards MUST NEVER be legal inside river rows gy=15, 16!
+                    int gy = c / GRID_X;
+                    if (!(CARDS[cid].flags & F_ANYWHERE) && (gy == 15 || gy == 16)) {
+                        assert(got == 0);
+                    }
                 }
+                assert((int)fast_m[1 + s] == any_ref);
             }
         }
         memset(env.units, 0, sizeof(env.units));
@@ -246,7 +350,7 @@ int main(void) {
     env.rng = 888;
     puf_init(&env, &kw);
     env.agents[0].observations = obs[0];
-    env.agents[0].actions = &act[0];
+    env.agents[0].actions = act[0];
     env.agents[0].rewards = &rew[0];
     env.agents[0].terminals = &term[0];
     env.agents[0].action_mask = mask[0];
@@ -255,7 +359,7 @@ int main(void) {
     int bsteps = 100000;
     clock_t bt0 = clock();
     for (int i = 0; i < bsteps; i++) {
-        act[0] = (float)pick_random_legal(mask[0], &brng);
+        pick_random_legal(mask[0], &brng, act[0]);
         puf_step(&env);
     }
     double bsec = (double)(clock() - bt0) / CLOCKS_PER_SEC;
@@ -276,7 +380,7 @@ int main(void) {
     env.rng = 777;
     puf_init(&env, &kw);
     env.agents[0].observations = obs[0];
-    env.agents[0].actions = &act[0];
+    env.agents[0].actions = act[0];
     env.agents[0].rewards = &rew[0];
     env.agents[0].terminals = &term[0];
     env.agents[0].action_mask = mask[0];
@@ -295,10 +399,10 @@ int main(void) {
     assert(fabsf(env.units[2].hp - CARDS[CARD_MINIONS].hp * CARD_LVL_SCALE[1]) < 1e-2f);
     assert(fabsf(env.units[3].hp - CARDS[CARD_SKEL].hp * CARD_LVL_SCALE[2]) < 1e-2f);
     assert(env.units[2].hp < 95.0f && env.units[1].hp > 1080.0f);
-    reset_match(&env);
+    puf_reset(&env);
     unsigned int lrng = 909;
     while (env.log.n < 12.0f) {
-        act[0] = (float)pick_random_legal(mask[0], &lrng);
+        pick_random_legal(mask[0], &lrng, act[0]);
         puf_step(&env);
     }
     assert(env.log.invalids == 0.0f);
@@ -319,7 +423,7 @@ int main(void) {
     puf_init(&env, &kw);
     for (int i = 0; i < 2; i++) {
         env.agents[i].observations = obs[i];
-        env.agents[i].actions = &act[i];
+        env.agents[i].actions = act[i];
         env.agents[i].rewards = &rew[i];
         env.agents[i].terminals = &term[i];
         env.agents[i].action_mask = mask[i];
@@ -345,6 +449,184 @@ int main(void) {
     assert(ud0 > 35 && ud1 > 35 && both_hi > 30);
     printf("Symmetrized asymmetric self-play (p0/p1_level=-3) verified (ud0=%d ud1=%d both_hi=%d)!\n",
         ud0, ud1, both_hi);
+
+    // 6g. Verify v2 mechanics: Barbarians/Skarmy/Bomber/Wizard/Witch, Resource-Equity PBRS,
+    // SPELL_WHIFF_PENALTY, and threat-sorted entity observation slots!
+    dict_set(&kw, "num_agents", 2);
+    dict_set(&kw, "num_bots", 0);
+    dict_set(&kw, "p0_deck", DECK_GIANTBEAT);
+    dict_set(&kw, "p1_deck", DECK_ARENA_WITCH);
+    dict_set(&kw, "p0_level", 11);
+    dict_set(&kw, "p1_level", 11);
+    memset(&env, 0, sizeof(env));
+    env.rng = 54321;
+    puf_init(&env, &kw);
+    for (int i = 0; i < 2; i++) {
+        env.agents[i].observations = obs[i];
+        env.agents[i].actions = act[i];
+        env.agents[i].rewards = &rew[i];
+        env.agents[i].terminals = &term[i];
+        env.agents[i].action_mask = mask[i];
+    }
+    puf_reset(&env);
+    // Resource-equity conservation on Giant back-of-king spawn (zero fake dip during deploy_delay!)
+    env.sides[0].elixir = 10.0f;
+    env.sides[0].deck[0] = CARD_GIANT;
+    env.sides[0].deck[1] = CARD_FIREBALL;
+    float eq_before = side_resource_equity(&env, 0);
+    float pen0_t = 0.0f, pen1_t = 0.0f;
+    play_card(&env, 0, 0, 0 * GRID_X + 8, &pen0_t, &pen1_t); // row 0, col 8 (behind King at 1x1!)
+    float eq_pending = side_resource_equity(&env, 0);
+    assert(fabsf(eq_pending - eq_before) < 1e-3f);
+    for (int k = 0; k < 5; k++) {
+        act[0][0] = 0; act[0][1] = 0;
+        act[1][0] = 0; act[1][1] = 0;
+        puf_step(&env);
+    }
+    int found_giant = 0;
+    for (int i = 0; i < env.units_hi; i++) {
+        if (env.units[i].alive && env.units[i].card == CARD_GIANT) {
+            assert(fabsf(env.units[i].eq_value - 5.0f) < 1e-3f);
+            found_giant = 1;
+        }
+    }
+    assert(found_giant);
+
+    // Spell whiff penalty: Fireball on empty corner -> pen0 <= -SPELL_WHIFF_PENALTY!
+    reset_match(&env);
+    env.sides[0].elixir = 10.0f;
+    env.sides[0].deck[0] = CARD_FIREBALL;
+    pen0_t = 0.0f;
+    pen1_t = 0.0f;
+    execute_card_spawn(&env, 0, CARD_FIREBALL, 1.0f, 16.0f, &pen0_t, &pen1_t);
+    for (int k = 0; k < 40; k++) {
+        step_physics(&env, PHYS_DT, &pen0_t, &pen1_t);
+    }
+    assert(pen0_t <= -SPELL_WHIFF_PENALTY + 1e-4f);
+
+    // Barbarians x5 + equal-level Fireball one-shots them with NO whiff penalty!
+    reset_match(&env);
+    pen0_t = 0.0f;
+    pen1_t = 0.0f;
+    execute_card_spawn(&env, 1, CARD_BARBS, 9.0f, 18.0f, &pen0_t, &pen1_t);
+    int n_barbs = 0;
+    for (int i = 0; i < env.units_hi; i++) {
+        if (env.units[i].alive && env.units[i].card == CARD_BARBS) {
+            assert(fabsf(env.units[i].eq_value - 1.0f) < 1e-3f);
+            n_barbs++;
+        }
+    }
+    assert(n_barbs == 5);
+    execute_card_spawn(&env, 0, CARD_FIREBALL, 9.0f, 18.0f, &pen0_t, &pen1_t);
+    for (int k = 0; k < 60; k++) {
+        step_physics(&env, PHYS_DT, &pen0_t, &pen1_t);
+    }
+    assert(pen0_t > -1e-4f); // no whiff penalty!
+    int alive_barbs = 0;
+    for (int i = 0; i < env.units_hi; i++) {
+        if (env.units[i].alive && env.units[i].card == CARD_BARBS) alive_barbs++;
+    }
+    assert(alive_barbs == 0);
+
+    // Skarmy x15 + Witch mobile spawner (spawns 4 free Skeletons with eq_value=0!)
+    reset_match(&env);
+    execute_card_spawn(&env, 1, CARD_SKARMY, 5.0f, 20.0f, &pen0_t, &pen1_t);
+    int n_ska = 0;
+    for (int i = 0; i < env.units_hi; i++) {
+        if (env.units[i].alive && env.units[i].card == CARD_SKARMY) n_ska++;
+    }
+    assert(n_ska == 15);
+    execute_card_spawn(&env, 0, CARD_WITCH, 9.0f, 6.0f, &pen0_t, &pen1_t);
+    for (int k = 0; k < 60; k++) { // 3.0s (> deploy 1.0s + first_spawn 1.0s)
+        step_physics(&env, PHYS_DT, &pen0_t, &pen1_t);
+    }
+    int witch_alive = 0, free_skels = 0;
+    for (int i = 0; i < env.units_hi; i++) {
+        if (env.units[i].alive && env.units[i].owner == 0) {
+            if (env.units[i].card == CARD_WITCH) witch_alive = 1;
+            if (env.units[i].card == CARD_SKEL && env.units[i].eq_value == 0.0f) free_skels++;
+        }
+    }
+    assert(witch_alive && free_skels >= 4);
+
+    // Threat-sorted entity obs: far enemy spawned FIRST (y=24), near enemy spawned SECOND (y=6)
+    // -> near enemy MUST appear in enemy entity slot 0!
+    reset_match(&env);
+    spawn_unit_val(&env, 1, CARD_WIZARD, 4.0f, 24.0f, 5.0f);
+    spawn_unit_val(&env, 1, CARD_BOMBER, 14.0f, 6.0f, 2.0f);
+    sync_obs_and_masks(&env);
+    int ents_off = OBS_GLOBAL + OBS_TOWERS + OBS_HAND + OBS_NEXT + OBS_OPP_TRACK + OBS_GRID;
+    int e0_off = ents_off + ENTITY_SLOTS * ENTITY_FEAT;
+    int e1_off = e0_off + ENTITY_FEAT;
+    assert(obs[0][e0_off + 1] < obs[0][e1_off + 1]); // closest threat first!
+    assert(fabsf((float)obs[0][e0_off + 1] - (6.0f / ARENA_H)) < 1e-3f);
+
+    // v3 Combat-trade shaping: Giant (F_TGT_BLDG) is EXEMPT from negative combat_trade,
+    // while non-tank combat troops (Archers/Valkyrie/Barbarians) produce exact zero-sum trade!
+    reset_match(&env);
+    spawn_unit_val(&env, 0, CARD_GIANT, 9.0f, 10.0f, 5.0f);
+    spawn_unit_val(&env, 1, CARD_BARBS, 9.0f, 18.0f, 1.0f);
+    float dummy_p0 = 0.0f, dummy_p1 = 0.0f;
+    damage_unit(&env, 1, 0, 500.0f, &dummy_p0, &dummy_p1); // Giant takes 500 dmg -> EXEMPT!
+    assert(fabsf(env.sides[0].combat_trade) < 1e-6f && fabsf(env.sides[1].combat_trade) < 1e-6f);
+    damage_unit(&env, 0, 1, CARDS[CARD_BARBS].hp, &dummy_p0, &dummy_p1); // Barbarian dies -> +1.0 / -1.0!
+    assert(fabsf(env.sides[0].combat_trade - 1.0f) < 1e-4f);
+    assert(fabsf(env.sides[1].combat_trade + 1.0f) < 1e-4f);
+    printf("v3 mechanics verified (Barbs/Skarmy/Bomber/Wizard/Witch, Tank-exempt Combat-Trade, Whiff=0.015, Sorted obs)!\n");
+
+    // 6h. Verify v4 exact 1x1-tile (18x32) pro defense geometry:
+    //   (a) Exact 4-3 Cannon pull (gx=10, gy=11 -> x=10.5, y=11.5) pulls left-bridge Hog into BOTH Princess Towers!
+    //   (b) Exact 1x1 cross-lane kite (gx=9, gy=12 -> x=9.5, y=12.5) pulls left-lane PEKKA across midline x=9.0!
+    reset_match(&env);
+    env.deploy_delay = 0.0f;
+    assert(cell_legal_for_card(&env, 0, CARD_CANNON, 11 * GRID_X + 10));
+    spawn_unit_val(&env, 1, CARD_HOG, 3.5f, 15.5f, 4.0f);
+    env.units[0].deploy_timer = 0.0f;
+    float cx43, cy43;
+    cell_to_ego_xy(11 * GRID_X + 10, &cx43, &cy43);
+    assert(fabsf(cx43 - 10.5f) < 1e-4f && fabsf(cy43 - 11.5f) < 1e-4f);
+    spawn_unit_val(&env, 0, CARD_CANNON, cx43, cy43, 3.0f);
+    env.units[1].deploy_timer = 0.0f;
+    int both_towers_fired = 0;
+    float hog_max_x = 0.0f;
+    for (int k = 0; k < 20; k++) {
+        act[0][0] = 0; act[0][1] = 0;
+        act[1][0] = 0; act[1][1] = 0;
+        puf_step(&env);
+        if (env.units[0].alive && env.units[0].x > hog_max_x) {
+            hog_max_x = env.units[0].x;
+        }
+        if (env.sides[0].towers[TOWER_LEFT].target_unit == 0
+                && env.sides[0].towers[TOWER_RIGHT].target_unit == 0) {
+            both_towers_fired = 1;
+        }
+    }
+    assert(hog_max_x > 8.5f && both_towers_fired);
+    assert(env.sides[0].towers[TOWER_LEFT].hp == PRINCESS_HP); // ZERO tower damage!
+
+    // Cross-lane 1x1 kiting: left-lane PEKKA pulled across midline x=9.0 by Ice Golem at (gx=9, gy=12)!
+    reset_match(&env);
+    env.deploy_delay = 0.0f;
+    spawn_unit_val(&env, 1, CARD_PEKKA, 4.5f, 13.5f, 7.0f);
+    env.units[0].deploy_timer = 0.0f;
+    float kx, ky;
+    cell_to_ego_xy(12 * GRID_X + 9, &kx, &ky);
+    assert(fabsf(kx - 9.5f) < 1e-4f && fabsf(ky - 12.5f) < 1e-4f);
+    spawn_unit_val(&env, 0, CARD_IGOLEM, kx, ky, 2.0f);
+    env.units[1].deploy_timer = 0.0f;
+    float pekka_max_x = 0.0f;
+    for (int k = 0; k < 40; k++) {
+        act[0][0] = 0; act[0][1] = 0;
+        act[1][0] = 0; act[1][1] = 0;
+        puf_step(&env);
+        if (env.units[0].alive && env.units[0].x > pekka_max_x) {
+            pekka_max_x = env.units[0].x;
+        }
+    }
+    assert(pekka_max_x > 9.0f); // PEKKA crossed midline into opposite lane!
+    printf("v4 1x1-tile pro defense geometry verified (4-3 Cannon pull -> BOTH towers, 0 dmg; PEKKA kited to x=%.2f > 9.0)!\n",
+        pekka_max_x);
+
     dict_set(&kw, "p0_level", 11);
     dict_set(&kw, "p1_level", 11);
 
@@ -361,7 +643,7 @@ int main(void) {
     puf_init(&env, &kw);
     for (int i = 0; i < 2; i++) {
         env.agents[i].observations = obs[i];
-        env.agents[i].actions = &act[i];
+        env.agents[i].actions = act[i];
         env.agents[i].rewards = &rew[i];
         env.agents[i].terminals = &term[i];
         env.agents[i].action_mask = mask[i];
@@ -374,8 +656,8 @@ int main(void) {
     for (int i = 0; i < steps; i++) {
         deck_seen[env.sides[0].deck_id]++;
         deck_seen[env.sides[1].deck_id]++;
-        act[0] = (float)pick_random_legal(mask[0], &prng);
-        act[1] = (float)pick_random_legal(mask[1], &prng);
+        pick_random_legal(mask[0], &prng, act[0]);
+        pick_random_legal(mask[1], &prng, act[1]);
         puf_step(&env);
         assert(rew[0] + rew[1] <= 1e-4f);
     }
@@ -390,6 +672,7 @@ int main(void) {
 
     puf_close(&env);
     dict_clear(&kw);
+    test_domain_randomization();
     printf("ALL MULTI-DECK CLASH ROYALE (40 CARDS / 9 ARCHETYPES) TESTS PASSED!\n");
     return 0;
 }
