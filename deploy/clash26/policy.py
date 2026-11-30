@@ -558,6 +558,109 @@ class Clash26V46Policy(Clash26V44Policy):
         return _unet_v46_shapes(hidden, num_layers)
 
 
+# --- v6: forward_clash26() in src/puffercpu.c built with -DCLASH26_V6 -----------------------
+# Same observation and actions as v4.6 (the actor never reads the 84-float privileged tail the
+# sim appends for the critic). Network changes:
+#   - 2x wider U-Net: 32 channels at 32x18, 64 at 16x9 and 8x5; tile keys of 32, scale 1/sqrt(32);
+#   - entity scatter: each live entity (32 x 14 floats after the grid, eo[2] > 0) goes through
+#     ReLU(ent_w1 (32, 16)) then ent_w2 (16, 32), and its positive part is added to 16 extra stem
+#     channels at its tile (stem 12 + 16 = 28 channels);
+#   - h1 gets a depthwise 3x3 residual + ReLU (dec1_dw) before the pointer;
+#   - the value head adds a privileged MLP (priv_w1, priv_w2): loaded, used only for the value.
+V6_C1, V6_CH = 32, 64
+V6_ENT_N, V6_ENT_FEAT, V6_ENT_IN, V6_ENT_HID, V6_ENT_SC = 32, 14, 16, 32, 16
+V6_STEM_IC = 12 + V6_ENT_SC
+V6_CONV_FLAT = V4_H3 * V4_W3 * V6_CH
+V6_CONCAT = V6_CONV_FLAT + V44_GRID_OFF + V46_TAIL
+V6_SEED_OUT = V6_CONV_FLAT + SLOTS * V6_C1 + V44_CARD_N + 1
+V6_KEY_SCALE = 0.176776695
+V6_PRIV_DIM, V6_PRIV_HID = 84, 128
+
+
+def _unet_v6_shapes(hidden, num_layers):
+    F, C = V6_C1, V6_CH
+    return ([(F, V6_STEM_IC), (F, 9), (F, 9), (C, F), (C, 9), (C, C),
+             (hidden, V6_CONCAT), (V6_ENT_HID, V6_ENT_IN), (V6_ENT_SC, V6_ENT_HID),
+             (V6_SEED_OUT, hidden), (C, 9), (C, C), (F, C), (F, 9),
+             (V6_PRIV_HID, hidden + V6_PRIV_DIM), (V6_PRIV_HID, 1)]
+            + [(3 * hidden, hidden)] * num_layers)
+
+
+def unet_v6_weight_count(hidden=512, num_layers=2):
+    n = 0
+    for r, c in _unet_v6_shapes(hidden, num_layers):
+        n = _align8(n + r * c)
+    return n
+
+
+class Clash26V6Policy(Clash26V46Policy):
+    """v6 (wider U-Net, entity scatter, fine residual conv). Same observation (obs.py layout
+    "v46", 5327 floats) and act() as v4.6."""
+    version = "v6"
+
+    @staticmethod
+    def shapes(hidden, num_layers):
+        return _unet_v6_shapes(hidden, num_layers)
+
+    def __init__(self, path, hidden=512, num_layers=2):
+        w = np.fromfile(path, dtype=np.float32)
+        need = unet_v6_weight_count(hidden, num_layers)
+        if len(w) != need:
+            raise ValueError(f"{path}: {len(w)} floats, v6 U-Net H={hidden} L={num_layers} "
+                             f"needs {need}")
+        self.hidden, self.num_layers = hidden, num_layers
+        self.obs_size = V44_GRID_END + self.tail
+        self.num_actions = 1 + SLOTS * V4_SP1
+        idx, ts = 0, []
+        for r, c in self.shapes(hidden, num_layers):
+            ts.append(w[idx:idx + r * c].reshape(r, c))
+            idx = _align8(idx + r * c)
+        (self.c1_pw, self.c1_dw, self.c2_dw, self.c2_pw, self.c3_dw, self.c3_pw,
+         self.proj, self.ent_w1, self.ent_w2, self.seed_w, self.dec2_dw, self.dec2_pw,
+         self.dec_proj, self.dec1_dw, self.priv_w1, self.priv_w2) = ts[:16]
+        self.gru = ts[16:]
+        self.coords = _v4_stem_coords()
+        self.reset()
+
+    def _entity_stem(self, ob):
+        sc = np.zeros((V4_H1, V4_W1, V6_ENT_SC), dtype=np.float32)
+        ents = ob[V44_GRID_END:V44_GRID_END + V6_ENT_N * V6_ENT_FEAT].reshape(V6_ENT_N, V6_ENT_FEAT)
+        for u in np.flatnonzero(ents[:, 2] > 0.0):
+            e = ents[u]
+            ei = np.concatenate([e, [1.0 if u < V6_ENT_N // 2 else -1.0, 1.0]]).astype(np.float32)
+            out = self.ent_w2 @ np.maximum(self.ent_w1 @ ei, 0.0)
+            gx = min(max(int(e[0] * V4_W1), 0), V4_W1 - 1)
+            gy = min(max(int(e[1] * V4_H1), 0), V4_H1 - 1)
+            sc[gy, gx] += np.maximum(out, 0.0)
+        return sc
+
+    def _forward(self, ob):
+        ob = ob[:self.obs_size]
+        grid = ob[V44_GRID_OFF:V44_GRID_END].reshape(GRID_CH, V4_H1, V4_W1).transpose(1, 2, 0)
+        stem = np.concatenate([grid, self.coords, self._entity_stem(ob)], -1)   # (32, 18, 28)
+        f0 = np.maximum(stem @ self.c1_pw.T, 0.0)                               # (32, 18, 32)
+        f1 = _dw3x3(f0, self.c1_dw, 1, resid=True, relu=True)
+        f2 = np.maximum(_dw3x3(f1, self.c2_dw, 2) @ self.c2_pw.T, 0.0)          # (16, 9, 64)
+        f3 = np.maximum(_dw3x3(f2, self.c3_dw, 2) @ self.c3_pw.T, 0.0)          # (8, 5, 64)
+        cat = np.concatenate([f3.reshape(-1), ob[:V44_GRID_OFF],
+                              ob[V44_GRID_END:V44_GRID_END + self.tail]])
+        x = _mingru_step(self.gru, self.state, np.maximum(self.proj @ cat, 0.0))
+        seed = self.seed_w @ x
+        s0 = seed[:V6_CONV_FLAT].reshape(V4_H3, V4_W3, V6_CH)
+        u2 = _up2_skip_relu(s0, f2)
+        h2 = np.maximum(_dw3x3(u2, self.dec2_dw, 1) @ self.dec2_pw.T + u2, 0.0)
+        h1 = _up2_skip_relu(h2 @ self.dec_proj.T, f1)
+        h1 = _dw3x3(h1, self.dec1_dw, 1, resid=True, relu=True)                 # (32, 18, 32)
+        keys = seed[V6_CONV_FLAT:V6_CONV_FLAT + SLOTS * V6_C1].reshape(SLOTS, V6_C1)
+        tiles = (keys @ h1.reshape(V4_SP1, V6_C1).T) * V6_KEY_SCALE              # (4, 576)
+        k0 = V6_CONV_FLAT + SLOTS * V6_C1
+        self.ability_logit = float(seed[k0 + V4_CARD_N])
+        # The privileged critic input is unknown in the real game: zeros (value only).
+        ph = np.maximum(self.priv_w1[:, :self.hidden] @ x, 0.0)
+        value = float(seed[k0 + V44_CARD_N]) + float(ph @ self.priv_w2[:, 0])
+        return seed[k0:k0 + V4_CARD_N].copy(), tiles, value
+
+
 def _logsumexp(x):
     m = np.max(x)
     return m + np.log(np.sum(np.exp(x - m))) if np.isfinite(m) else m
@@ -572,7 +675,8 @@ def ckpt_grid(path):
     """(GRID_X, GRID_Y) a checkpoint was trained on, from its size (no weights loaded)."""
     n = os.path.getsize(path) // 4
     fine = (unet_v4_weight_count(512, 2), unet_v42_weight_count(512, 2),
-            unet_v44_weight_count(512, 2), unet_v46_weight_count(512, 2))
+            unet_v44_weight_count(512, 2), unet_v46_weight_count(512, 2),
+            unet_v6_weight_count(512, 2))
     return Clash26V4Policy.grid if n in fine else (9, 16)
 
 
@@ -580,6 +684,8 @@ def load_policy(path):
     """Clash26V42Policy / Clash26V4Policy / Clash26UNetPolicy (v4.2 / v4 / v3 U-Nets, by
     file size), else the linear-encoder Clash26Policy (v2 and earlier)."""
     n = os.path.getsize(path) // 4
+    if n == unet_v6_weight_count(512, 2):
+        return Clash26V6Policy(path)
     if n == unet_v46_weight_count(512, 2):
         return Clash26V46Policy(path)
     if n == unet_v44_weight_count(512, 2):

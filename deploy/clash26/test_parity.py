@@ -14,23 +14,28 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from policy import Clash26Policy, Clash26V46Policy, NUM_ACTIONS, OBS_SIZE, load_policy  # noqa: E402
+from policy import (Clash26Policy, Clash26V46Policy, Clash26V6Policy, NUM_ACTIONS,  # noqa: E402
+                    OBS_SIZE, load_policy)
 
 STEPS = 16
 
 
-def run_dump(src, weights, out):
+def run_dump(src, weights, out, flags=()):
     with tempfile.TemporaryDirectory() as tmp:
         exe = os.path.join(tmp, "dump")
-        subprocess.run(["cc", "-O2", "-w", "-o", exe, os.path.join(HERE, src), "-lm"], check=True)
+        subprocess.run(["cc", "-O2", "-w", *flags, "-o", exe, os.path.join(HERE, src), "-lm"],
+                       check=True)
         subprocess.run([exe, weights, out, str(STEPS)], check=True)
 
 
-def main_v46(pol, weights):
+def main_v46(pol, weights, v6=False):
     dec_out = 6 + 4 * 576 + 1    # card logits (ability last), 4 x 576 tiles, value
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "ref.bin")
-        run_dump("parity_dump_v46.c", weights, out)
+        if v6:
+            run_dump("parity_dump_v6.c", weights, out, ("-DCLASH26_V6",))
+        else:
+            run_dump("parity_dump_v46.c", weights, out)
         ref = np.fromfile(out, dtype=np.float32).reshape(STEPS, pol.obs_size + dec_out)
     worst, same_argmax = 0.0, 0
     for t in range(STEPS):
@@ -45,8 +50,9 @@ def main_v46(pol, weights):
 def main(weights):
     pol = load_policy(weights)
     if isinstance(pol, Clash26V46Policy):
-        worst, same_argmax = main_v46(pol, weights)
-        print(f"v4.6 U-Net: steps={STEPS} max_rel_err={worst:.2e} argmax_match={same_argmax}/{STEPS}")
+        v6 = isinstance(pol, Clash26V6Policy)
+        worst, same_argmax = main_v46(pol, weights, v6)
+        print(f"{'v6' if v6 else 'v4.6'} U-Net: steps={STEPS} max_rel_err={worst:.2e} argmax_match={same_argmax}/{STEPS}")
         ok = worst < 1e-4 and same_argmax == STEPS
         print("PARITY OK" if ok else "PARITY FAIL")
         return 0 if ok else 1
