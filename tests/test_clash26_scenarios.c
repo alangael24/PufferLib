@@ -339,19 +339,22 @@ static void random_actions(unsigned int* rng) {
 }
 
 // Side 0's total reward over one game played with random actions from `seed`.
+// Side 0's return over one random game, discounted by the shaping gamma (what PPO optimises).
 static double play_game(Env* env, float trade_scale, unsigned int seed, float* trade_log) {
     setup(env, 0.0f, 0.0f);
     env->trade_value_scale = trade_scale;
+    env->pbrs_gamma = 0.999f;
     env->rng = 1234;
     reset_match(env);
     sync_obs_and_masks(env);
     unsigned int rng = seed;
-    double ret = 0.0;
+    double ret = 0.0, disc = 1.0;
     float n0 = env->log.n;
     for (int st = 0; st < 3000; st++) {
         random_actions(&rng);
         puf_step(env);
-        ret += REW[0];
+        ret += disc * REW[0];
+        disc *= 0.999;
         if (TERM[0] > 0.5f) {
             break;
         }
@@ -422,8 +425,10 @@ static void test_trade_value(Env* env) {
         ACT[0][0] = 0.0f;
     }
     assert(fabsf(play_sum) < 0.5f);   // only elixir regen noise
-    // Potential-based: over a whole game the shaping sums to ~0 (normal start, potential 0),
-    // so it changes credit assignment, not who wins. Same random game with and without it.
+    // Potential-based with the learner's gamma: the discounted return of a whole game is the
+    // same with and without it (normal start, potential 0; terminal potential 0), so it
+    // changes credit assignment, not which policy is best. An undiscounted difference would
+    // pay (1 - gamma) x the lead every step for sitting on it.
     float t_on = 0.0f, t_off = 0.0f;
     double r_on = play_game(env, 0.01f, 77u, &t_on);
     double r_off = play_game(env, 0.0f, 77u, &t_off);
@@ -523,11 +528,22 @@ static void test_drills(Env* env) {
     int n = 2000, low = 0, focus_def = 0, focus = 0;
     for (int i = 0; i < n; i++) {
         reset_match(env);
-        assert(env->drill_end > env->match_time + 11.9f && env->drill_end < env->match_time + 20.1f);
+        // 12-20 s plus the threat's walk from its spawn to y 16 (at most 7 tiles at 0.5 t/s).
+        assert(env->drill_end > env->match_time + 11.9f && env->drill_end < env->match_time + 34.1f);
         int d = env->drill_def, a = 1 - d;
         int att = 0;
         for (int u = 0; u < env->units_hi; u++) {
             att += env->units[u].alive && env->units[u].owner == a;
+        }
+        // The threat (the attacker's first unit) is deployed before the river, as in a game
+        // (multi-unit cards fan out up to ~1 tile around the point).
+        for (int u = 0; u < env->units_hi; u++) {
+            if (env->units[u].alive && env->units[u].owner == a) {
+                float ex, ey;
+                world_to_ego(a, env->units[u].x, env->units[u].y, &ex, &ey);
+                assert(ey < RIVER_Y0 + 1.0f && ey > 7.5f);
+                break;
+            }
         }
         assert(att >= 1 && c26_is_troop_card(env->drill_threat));
         assert(env->sides[d].elixir >= 0.0f && env->sides[d].elixir <= MAX_ELIXIR);
@@ -563,7 +579,7 @@ static void test_drills(Env* env) {
     // A drill can also end as a normal match (a tower falls and it crosses the end of
     // regulation with unequal crowns): rare, and then it is not counted as a drill.
     assert(ends == 100 && env->drills_done - done0 >= 95 && env->drills_done - done0 <= 100
-        && tmax < 20.5f);
+        && tmax < 34.5f);
     int moved = 0;
     for (int c = 0; c < NUM_CARDS; c++) {
         moved += env->drill_score[c] != 0.5f;
@@ -621,7 +637,7 @@ static void test_drill_wave2(Env* env) {
         reset_match(env);
         sync_obs_and_masks(env);
         float t_wave = env->drill_wave2_t, start = env->match_time;
-        assert(t_wave > start + 5.9f && t_wave < start + 10.1f);
+        assert(t_wave > start + 5.9f && t_wave < start + 24.1f);     // + the first threat's walk
         assert(env->drill_end > t_wave + 9.9f && env->drill_end < t_wave + 15.1f);
         int a = 1 - env->drill_def;
         float lane_x = -1.0f;

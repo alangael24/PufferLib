@@ -805,6 +805,7 @@ struct Env {
     float scen_score[C26_N_SCEN];  // EMA of the focus side's score per scenario (adaptive mix)
     float spell_value_scale; // reward per elixir of spell value above its cost (zero-sum)
     float trade_value_scale; // reward per elixir of equity traded (zero-sum potential shaping)
+    float pbrs_gamma;        // discount of the potential-based shaping: must equal train.gamma
     float last_trade;        // side 0's equity lead at the previous step
     float trade_sum0;        // side 0's equity gain this match (log)
     int scen_force;          // > 0: every match starts from this scenario (evaluation)
@@ -1610,6 +1611,15 @@ static inline float side_resource_equity(const Clash26* env, int owner) {
 // counterpush, is rewarded when it happens, tanks and building-targeters included. It is
 // potential-based (back to 0 at the end of the match), so it does not change which policy
 // wins, only how fast the trade is credited. Towers are not in it (state_potential has them).
+// Potential-based shaping leaves the optimal policy unchanged only when it is
+// gamma * phi(s') - phi(s) with the learner's own gamma (Ng et al. 1999). An undiscounted
+// phi(s') - phi(s) under a discounted learner adds (1 - gamma) * phi(s') every step, a small
+// bonus for sitting on an elixir lead instead of cashing it in on a tower. pbrs_gamma comes
+// from [env] pbrs_gamma (= [train] gamma); unset (0) keeps the old PBRS_GAMMA.
+static inline float c26_pbrs_gamma(const Clash26* env) {
+    return env->pbrs_gamma > 0.0f ? env->pbrs_gamma : PBRS_GAMMA;
+}
+
 static inline float c26_trade_potential(const Clash26* env) {
     if (env->trade_value_scale <= 0.0f) {
         return 0.0f;
@@ -4200,6 +4210,22 @@ static float c26_drill_lead(const Clash26* env) {
     return c26_drill_equity(env, d) - c26_drill_equity(env, 1 - d);
 }
 
+// Where a drill threat is deployed (attacker's ego y): before the river (RIVER_Y0 = 15), as a
+// player deploys at the bridge, so the defender sees it come. Threats spawned up to y 18.5
+// (over the river) made Royal Giant cost 45% of a tower instead of 27% (h2h H2H_SPLIT,
+// 2026-11-29). Heavy cards (7+ elixir) and heavy air (5+ elixir) start further back, as they
+// are usually played behind.
+static float c26_drill_spawn_y(Clash26* env, int cid) {
+    int heavy = CARDS[cid].cost >= 7.0f || ((CARDS[cid].flags & F_AIR) && CARDS[cid].cost >= 5.0f);
+    return heavy ? 9.0f + 5.0f * c26_frand(env) : 11.0f + 3.5f * c26_frand(env);
+}
+
+// Extra drill time for a threat deployed at ego y: the walk to y 16 (where the old spawns
+// were on average), so the contact part of the drill keeps its length (Golem ~6 s).
+static float c26_drill_travel(int cid, float ey) {
+    return fmaxf(0.0f, 16.0f - ey) / fmaxf(0.5f, CARDS[cid].speed);
+}
+
 // Second wave: another threat for the attacker, half the time in the other lane. Its units
 // are free, so the drill baseline and the trade potential absorb them (no reward for the
 // spawn itself); what counts is how much of it the defender can still stop.
@@ -4208,7 +4234,9 @@ static void c26_drill_wave2(Clash26* env) {
     float before = c26_drill_lead(env);
     int k = c26_pick_threat(env);
     float lane = (rand_r(&env->rng) & 1u) ? 3.5f : 14.5f;
-    c26_scen_place(env, a, k, lane + (c26_frand(env) - 0.5f) * 2.0f, 13.5f + 5.0f * c26_frand(env));
+    float ey = c26_drill_spawn_y(env, k);
+    c26_scen_place(env, a, k, lane + (c26_frand(env) - 0.5f) * 2.0f, ey);
+    env->drill_end += c26_drill_travel(k, ey);
     env->drill_eq0 += c26_drill_lead(env) - before;
     env->last_trade = c26_trade_potential(env);
     env->drill_wave2_t = 0.0f;
@@ -4232,7 +4260,8 @@ static void c26_apply_drill(Clash26* env) {
     env->match_time = 170.0f * c26_frand(env);
     int threat = c26_pick_threat(env);
     float lane = (rand_r(&env->rng) & 1u) ? 3.5f : 14.5f;
-    float ey = 13.5f + 5.0f * c26_frand(env);
+    float ey = c26_drill_spawn_y(env, threat);
+    float ey0 = ey;
     c26_scen_place(env, a, threat, lane + (c26_frand(env) - 0.5f) * 2.0f, ey);
     if (env->drill_force < 0 && c26_frand(env) < 0.5f) {
         int want = 1 + (c26_frand(env) < 0.4f), placed = 0;
@@ -4274,11 +4303,12 @@ static void c26_apply_drill(Clash26* env) {
     env->drill_def = d;
     env->drill_threat = threat;
     env->drill_eq0 = c26_drill_lead(env);
-    env->drill_end = env->match_time + 12.0f + 8.0f * c26_frand(env);
+    env->drill_end = env->match_time + 12.0f + 8.0f * c26_frand(env) + c26_drill_travel(threat, ey0);
     env->drill_wave2_t = 0.0f;
     env->drill_spent = 0.0f;
     if (env->drill_wave2 > 0.0f && c26_frand(env) < env->drill_wave2) {
-        env->drill_wave2_t = env->match_time + 6.0f + 4.0f * c26_frand(env);
+        env->drill_wave2_t = env->match_time + 6.0f + 4.0f * c26_frand(env)
+            + c26_drill_travel(threat, ey0);
         env->drill_end = env->drill_wave2_t + 10.0f + 5.0f * c26_frand(env);
     }
     env->scen_type = 0;
@@ -4613,8 +4643,9 @@ void puf_step(Clash26* env) {
 
     float cur0 = state_potential(env, 0);
     float cur1 = state_potential(env, 1);
-    float sh0 = PBRS_BETA * (PBRS_GAMMA * cur0 - env->last_potential[0]);
-    float sh1 = PBRS_BETA * (PBRS_GAMMA * cur1 - env->last_potential[1]);
+    float g = c26_pbrs_gamma(env);
+    float sh0 = PBRS_BETA * (g * cur0 - env->last_potential[0]);
+    float sh1 = PBRS_BETA * (g * cur1 - env->last_potential[1]);
     env->last_potential[0] = cur0;
     env->last_potential[1] = cur1;
     float trade = TRADE_REWARD_SCALE * env->sides[0].combat_trade;
@@ -4623,7 +4654,7 @@ void puf_step(Clash26* env) {
     float anti = 0.5f * (sh0 - sh1) + trade;
     if (env->trade_value_scale > 0.0f) {
         float tp = c26_trade_potential(env);
-        anti += env->trade_value_scale * (tp - env->last_trade);
+        anti += env->trade_value_scale * (g * tp - env->last_trade);
         env->trade_sum0 += tp - env->last_trade;
         env->last_trade = tp;
     }
@@ -5143,6 +5174,8 @@ void puf_init(Env* env, Dict* kwargs) {
     env->spell_value_scale = svs ? svs->value : 0.0f;
     DictItem* tvs = dict_find(kwargs, "trade_value_scale");
     env->trade_value_scale = tvs ? tvs->value : 0.0f;
+    DictItem* pg = dict_find(kwargs, "pbrs_gamma");
+    env->pbrs_gamma = pg ? pg->value : 0.0f;
     DictItem* dfr = dict_find(kwargs, "drill_frac");
     env->drill_frac = dfr ? dfr->value : 0.0f;
     DictItem* dw2 = dict_find(kwargs, "drill_wave2");

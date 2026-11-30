@@ -374,7 +374,10 @@ def main():
                          "--levels none, 4 with --levels user = Training Camp)")
     ap.add_argument("--opp-tower-level", type=int, default=None,
                     help="opponent tower level (default: same as ours)")
-    ap.add_argument("--seconds", type=float, default=200)
+    # A match with overtime runs past 300 s of wall time (intro, 3:00, up to 2:00 of overtime);
+    # the loop also ends on its own once the battle timer is gone. The old 200 s default
+    # stopped playing in the middle of overtime.
+    ap.add_argument("--seconds", type=float, default=360)
     ap.add_argument("--start-training", action="store_true",
                     help="start a Training Camp match once everything is loaded, so the policy "
                          "plays from the first second (never a ranked match)")
@@ -393,6 +396,11 @@ def main():
                          "probability spread over hundreds of cells, 'wait' is one); v3 uses "
                          "the two-stage wait rule, v4 the best card then its best tile")
     args = ap.parse_args()
+    if args.live and not args.start_training:
+        # The bot plays Training Camp only, never a ranked match against people: --live never
+        # joins a battle already on screen, it always starts its own Training Camp match.
+        ap.error("--live plays only Training Camp: add --start-training (it starts the match "
+                 "from the main menu itself)")
     np.seterr(all="ignore")
 
     calib = L.load_calib()
