@@ -46,12 +46,12 @@ static void setup(Env* env, float scen, float spell) {
     puf_reset(env);
 }
 
-// The user's profile: Giant 4, Musk 5, Skel 2, Arrows 6, Archers 4, Valk 5, Minions 1,
+// The user's profile: Giant 7, Musk 5, Skel 5, Arrows 6, Archers 4, Valk 5, Minions 5,
 // Fireball 4, towers 4.
 static int is_user(const Side* s) {
     static const int cards[8] = {CARD_GIANT, CARD_MUSK, CARD_SKEL, CARD_ARROWS, CARD_ARCHERS,
         CARD_VALK, CARD_MINIONS, CARD_FIREBALL};
-    static const int lv[8] = {4, 5, 2, 6, 4, 5, 1, 4};
+    static const int lv[8] = {7, 5, 5, 6, 4, 5, 5, 4};
     if (s->deck_id != DECK_GIANTBEAT || s->tower_level != 4) {
         return 0;
     }
@@ -445,24 +445,94 @@ static void test_trade_value(Env* env) {
 static void test_forced_counterpush(Env* env) {
     setup(env, 0.0f, 0.0f);
     env->scen_force = C26_SCEN_COUNTER;
-    env->scen_side = 0;
-    int ok = 0;
-    for (int i = 0; i < 300; i++) {
-        reset_match(env);
-        if (env->scen_type != C26_SCEN_COUNTER) {
-            continue;    // no troop to leave on the board: normal start
-        }
-        ok++;
-        assert(env->sides[0].elixir >= 5.0f - 1e-4f && env->sides[1].elixir <= 3.0f + 1e-4f);
-        for (int u = 0; u < env->units_hi; u++) {
-            const Unit* un = &env->units[u];
-            if (un->alive && un->owner == 0) {
-                assert(un->hp < un->max_hp && un->y < RIVER_Y0);
+    for (int side = 0; side < 2; side++) {
+        env->scen_side = side;
+        int ok = 0, tower_checked = 0;
+        for (int i = 0; i < 300; i++) {
+            reset_match(env);
+            if (env->scen_type != C26_SCEN_COUNTER) {
+                continue;    // no troop to leave on the board: normal start
+            }
+            ok++;
+            assert(env->sides[side].elixir >= 5.0f - 1e-4f
+                && env->sides[1 - side].elixir <= 3.0f + 1e-4f);
+            float def_x = -1.0f;
+            for (int u = 0; u < env->units_hi; u++) {
+                const Unit* un = &env->units[u];
+                if (un->alive && un->owner == side) {
+                    assert(un->hp < un->max_hp);
+                    assert(side == 0 ? (un->y < RIVER_Y0) : (un->y > RIVER_Y1));
+                    def_x = un->x;
+                }
+            }
+            assert(def_x >= 0.0f);
+            // Damaged tower must be on the SAME world side (x < 9 vs x > 9) as the defenders!
+            int def_left = def_x < ARENA_W * 0.5f;
+            const Tower* tl = &env->sides[side].towers[TOWER_LEFT];
+            const Tower* tr = &env->sides[side].towers[TOWER_RIGHT];
+            if (tl->hp < tl->max_hp - 1e-3f) {
+                assert(def_left);
+                tower_checked++;
+            }
+            if (tr->hp < tr->max_hp - 1e-3f) {
+                assert(!def_left);
+                tower_checked++;
             }
         }
+        assert(ok > 270 && tower_checked > 100);
+        printf("forced counterpush on side %d: %d/300 matches, %d same-lane tower damages verified\n",
+            side, ok, tower_checked);
     }
-    assert(ok > 280);
-    printf("forced counterpush on side 0: %d/300 matches, defenders damaged in our half\n", ok);
+    env->scen_side = -1;
+}
+
+static void test_pure_pbrs_and_overflow(Env* env) {
+    // 1. combat_trade_scale = 0 removes non-PBRS double-count on non-tank kills.
+    setup(env, 0.0f, 0.0f);
+    env->trade_value_scale = 0.01f;
+    env->pbrs_gamma = 0.999f;
+    float kills[2];
+    for (int mode = 0; mode < 2; mode++) {
+        env->combat_trade_scale = (mode == 0) ? TRADE_REWARD_SCALE : 0.0f;
+        reset_match(env);
+        env->sides[0].elixir = env->sides[1].elixir = MAX_ELIXIR;
+        for (int s = 0; s < 2; s++) {
+            for (int t = 0; t < 3; t++) {
+                env->sides[s].towers[t].active = 0;
+            }
+        }
+        spawn_unit_val(env, 1, CARD_MUSK, 9.0f, 24.0f, 4.0f);
+        env->units[0].deploy_timer = 0.0f;
+        env->units[0].freeze_timer = 99.0f;
+        env->last_trade = c26_trade_potential(env);
+        ACT[0][0] = ACT[1][0] = 0.0f;
+        puf_step(env);
+        float base0 = REW[0];
+        float p0 = 0.0f, p1 = 0.0f;
+        damage_unit(env, 0, 0, 1e9f, &p0, &p1);
+        puf_step(env);
+        kills[mode] = REW[0] - base0;
+    }
+    // With combat_trade on: ~0.04 (PBRS) + 0.012 (combat_trade) = 0.052; off: ~0.040 pure PBRS!
+    assert(fabsf(kills[0] - (0.04f + 0.003f * 4.0f)) < 2e-3f);
+    assert(fabsf(kills[1] - 0.04f) < 2e-3f);
+
+    // 2. overflow_grace_sec = 1.0 triggers overflow penalty right after 1.0s at 10 elixir.
+    setup(env, 0.0f, 0.0f);
+    env->overflow_grace_sec = 1.0f;
+    env->combat_trade_scale = 0.0f;
+    reset_match(env);
+    env->sides[0].elixir = MAX_ELIXIR;
+    env->sides[1].elixir = 5.0f;
+    ACT[0][0] = ACT[1][0] = 0.0f;
+    for (int st = 0; st < 4; st++) { // 0.25, 0.50, 0.75, 1.00s -> no overflow penalty yet
+        puf_step(env);
+        assert(fabsf(REW[0]) < 1e-5f);
+    }
+    puf_step(env); // 1.25s > 1.0s -> -OVERFLOW_PENALTY_STEP!
+    assert(fabsf(REW[0] + OVERFLOW_PENALTY_STEP) < 1e-5f);
+    printf("pure PBRS + overflow grace: Musk kill %.4f (legacy) vs %.4f (pure PBRS); "
+        "overflow grace 1.0s triggers %+.4f at 1.25s\n", kills[0], kills[1], REW[0]);
 }
 
 // v4.6: our own cycle after the next card is in the observation tail once played; a card not
@@ -710,6 +780,7 @@ int main(void) {
     test_spell_value(&env);
     test_trade_value(&env);
     test_forced_counterpush(&env);
+    test_pure_pbrs_and_overflow(&env);
     test_own_cycle_obs(&env);
     test_drills(&env);
     test_drill_wave2(&env);

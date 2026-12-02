@@ -395,7 +395,7 @@ static void c26x_proj_impact(Clash26* env, const Projectile* hit, float* p0, flo
             ps->pushback, ps->aoe_air, ps->aoe_ground, ps->buff,
             ps->buff_time, hit->scale, 1, spell, p0, p1);
         if (spell && hits == 0) {
-            add_owner_penalty(hit->owner, -SPELL_WHIFF_PENALTY, p0, p1);
+            add_owner_penalty(hit->owner, -c26_spell_whiff_pen(env), p0, p1);
         }
     } else if (hit->target_unit >= 0) {
         if (env->units[hit->target_unit].alive) {
@@ -868,7 +868,7 @@ static int c26x_zone_step(Clash26* env, AreaZone* z, float dt, float* p0, float*
     if (z->age >= z->life || (a->spawn_type >= 0 && z->spawn_left <= 0)) {
         int offensive = !a->only_own && (a->dmg > 0.0f || (bs && bs->dps > 0.0f) || a->buff >= 0);
         if (offensive && !(z->hit_any & 1) && z->follow < 0 && a->proj < 0) {
-            add_owner_penalty(z->owner, -SPELL_WHIFF_PENALTY, p0, p1);
+            add_owner_penalty(z->owner, -c26_spell_whiff_pen(env), p0, p1);
         }
         return 1;
     }

@@ -141,7 +141,11 @@ int main(void) {
     assert(env.sides[1].deck_id == DECK_LAVALOON);
     assert(fabsf(env.sides[0].elixir - 6.0f) < 1e-4f);
     assert(GRID_X == 18 && GRID_Y == 32 && GRID_CELLS == 576);
+#ifdef CLASH26_V6
+    assert(OBS_SIZE == 5411 && MASK_SIZE == 582 && NUM_ATNS == 2 && NUM_CARDS == 109);
+#else
     assert(OBS_SIZE == 5327 && MASK_SIZE == 582 && NUM_ATNS == 2 && NUM_CARDS == 109);
+#endif
     printf("init multi-deck 1x1-tile (HOG26 vs LAVALOON) verified (OBS_SIZE=%d, MASK=%d, GRID=%dx%d, CARDS=%d, DECKS=%d)\n",
         OBS_SIZE, MASK_SIZE, GRID_X, GRID_Y, NUM_CARDS, NUM_DECKS);
 
@@ -394,11 +398,11 @@ int main(void) {
     spawn_unit(&env, 0, CARD_VALK, 9.0f, 12.0f);
     spawn_unit(&env, 0, CARD_MINIONS, 9.0f, 14.0f);
     spawn_unit(&env, 0, CARD_SKEL, 9.0f, 8.0f);
-    assert(fabsf(env.units[0].hp - CARDS[CARD_GIANT].hp * CARD_LVL_SCALE[4]) < 1e-2f);
+    assert(fabsf(env.units[0].hp - CARDS[CARD_GIANT].hp * CARD_LVL_SCALE[7]) < 1e-2f);
     assert(fabsf(env.units[1].hp - CARDS[CARD_VALK].hp * CARD_LVL_SCALE[5]) < 1e-2f);
-    assert(fabsf(env.units[2].hp - CARDS[CARD_MINIONS].hp * CARD_LVL_SCALE[1]) < 1e-2f);
-    assert(fabsf(env.units[3].hp - CARDS[CARD_SKEL].hp * CARD_LVL_SCALE[2]) < 1e-2f);
-    assert(env.units[2].hp < 95.0f && env.units[1].hp > 1080.0f);
+    assert(fabsf(env.units[2].hp - CARDS[CARD_MINIONS].hp * CARD_LVL_SCALE[5]) < 1e-2f);
+    assert(fabsf(env.units[3].hp - CARDS[CARD_SKEL].hp * CARD_LVL_SCALE[5]) < 1e-2f);
+    assert(env.units[2].hp > 125.0f && env.units[1].hp > 1080.0f);
     puf_reset(&env);
     unsigned int lrng = 909;
     while (env.log.n < 12.0f) {
@@ -432,8 +436,14 @@ int main(void) {
     int ud0 = 0, ud1 = 0, both_hi = 0;
     for (int k = 0; k < 200; k++) {
         reset_match(&env);
-        int is_ud0 = (fabsf(env.sides[0].card_scale[CARD_MINIONS] - CARD_LVL_SCALE[1]) < 1e-4f);
-        int is_ud1 = (fabsf(env.sides[1].card_scale[CARD_MINIONS] - CARD_LVL_SCALE[1]) < 1e-4f);
+        int is_ud0 = (env.sides[0].tower_level == 4
+            && fabsf(env.sides[0].card_scale[CARD_GIANT] - CARD_LVL_SCALE[7]) < 1e-4f
+            && fabsf(env.sides[0].card_scale[CARD_ARROWS] - CARD_LVL_SCALE[6]) < 1e-4f
+            && fabsf(env.sides[0].card_scale[CARD_FIREBALL] - CARD_LVL_SCALE[4]) < 1e-4f);
+        int is_ud1 = (env.sides[1].tower_level == 4
+            && fabsf(env.sides[1].card_scale[CARD_GIANT] - CARD_LVL_SCALE[7]) < 1e-4f
+            && fabsf(env.sides[1].card_scale[CARD_ARROWS] - CARD_LVL_SCALE[6]) < 1e-4f
+            && fabsf(env.sides[1].card_scale[CARD_FIREBALL] - CARD_LVL_SCALE[4]) < 1e-4f);
         assert(!(is_ud0 && is_ud1));
         if (is_ud0) {
             assert(env.sides[0].deck_id == DECK_GIANTBEAT && env.sides[0].tower_level == 4);

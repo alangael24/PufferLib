@@ -94,10 +94,15 @@ static inline void c26_obs_add(obs_t* dst, float delta) {
 // Scenario starts (scenario_frac): 0 normal, 1 a push already at the bridge, 2 damaged or
 // fallen towers, 3 the last 30 s of regulation, 4 overtime, 5 lopsided elixir, 6 a clump of
 // enemy troops with a damage spell in hand, 7 a counterpush (troops left over from a
-// defence, the tank in hand, the opponent short on elixir).
-#define C26_N_SCEN 8
+// defence, the tank in hand, the opponent short on elixir), 8 bait / counter out-of-cycle
+// punish (rival just spent its counter spell/building, punisher holds threat + elixir),
+// 9 heavy overcommit / elixir-advantage punish (rival dropped expensive unit in back at low
+// elixir while punisher sits at 7.5-10 elixir).
+#define C26_N_SCEN 10
 #define C26_SCEN_PUSH 1
 #define C26_SCEN_COUNTER 7
+#define C26_SCEN_BAIT 8
+#define C26_SCEN_PUNISH 9
 #define C26_UNIT_BUFFS 3
 #define MAX_PROJS 96
 #define MAX_LOGS 8
@@ -135,7 +140,16 @@ static inline void c26_obs_add(obs_t* dst, float delta) {
 #define OBS_DRILL 1
 #define OBS_TAIL (OBS_CYCLE + OBS_DRILL)
 #define OBS_TAIL_OFF (OBS_GLOBAL + OBS_TOWERS + OBS_HAND + OBS_NEXT + OBS_OPP_TRACK + OBS_GRID + OBS_ENTS)
-#define OBS_SIZE (OBS_TAIL_OFF + OBS_TAIL)
+#define OBS_BASE_SIZE (OBS_TAIL_OFF + OBS_TAIL)
+#ifdef CLASH26_V6
+// Asymmetric Privileged Critic tail (84 floats: true opponent elixir/overflow/pending + 5 true hand/next cards).
+// NEVER read by the Actor encoder, MinGRU, or policy heads — ONLY by the training value head!
+#define OBS_PRIV (4 + 5 * CARD_SEM_FEAT)
+#define OBS_SIZE (OBS_BASE_SIZE + OBS_PRIV)
+#else
+#define OBS_PRIV 0
+#define OBS_SIZE OBS_BASE_SIZE
+#endif
 
 enum {
     // 0..7: Hog 2.6 Cycle
@@ -761,6 +775,11 @@ struct Log {
     float scen_push;    // EMA score in the push-at-the-bridge scenario
     float scen_counter; // EMA score in the counterpush scenario
     float drill_def;    // mean EMA defence score over drill threats (focus side)
+    float spell_casts;  // avg valued damage spells cast per match by side 0
+    float spell_whiffs; // avg 0-hit spells per match by side 0 (whiff% = spell_whiffs / spell_casts)
+    float spell_net;    // avg sum(value - cost) of spells per match by side 0
+    float drill_s;      // live EMA (0.95/0.05) of focus-side drill score
+    float drill_spent;  // live EMA (0.95/0.05) of defender elixir spent per drill
     float n;
 };
 
@@ -803,8 +822,13 @@ struct Env {
     float scenario_frac;  // prob that a match starts from a generated scenario (c26_scenario)
     int scen_type;        // scenario of the current match (0 = normal start)
     float scen_score[C26_N_SCEN];  // EMA of the focus side's score per scenario (adaptive mix)
-    float spell_value_scale; // reward per elixir of spell value above its cost (zero-sum)
-    float trade_value_scale; // reward per elixir of equity traded (zero-sum potential shaping)
+    float spell_value_scale;   // reward per elixir of spell value above its cost (zero-sum)
+    float spell_whiff_penalty; // penalty for a 0-hit spell (default SPELL_WHIFF_PENALTY)
+    float trade_value_scale;   // reward per elixir of equity traded (zero-sum potential shaping)
+    float combat_trade_scale; // legacy non-PBRS non-tank combat-trade scale (0 = pure PBRS!)
+    float overflow_grace_sec; // seconds allowed at 10 elixir before overflow penalty ticks
+    int mirror_aug;           // 1 = random per-side left-right mirror augmentation each match
+    int mirror_x[2];          // active horizontal mirror bit per side (0 or 1)
     float pbrs_gamma;        // discount of the potential-based shaping: must equal train.gamma
     float last_trade;        // side 0's equity lead at the previous step
     float trade_sum0;        // side 0's equity gain this match (log)
@@ -824,9 +848,15 @@ struct Env {
     float last_drill_s, last_drill_dmg, last_drill_eq;
     float drill_wave2;       // prob that a drill gets a second wave (over-defending costs)
     float drill_board;       // drill score: board equity counts this much of banked elixir
+    float drill_covered_frac;// prob a drill starts with a friendly defender already on lane
     float drill_wave2_t;     // match_time of the pending second wave (0: none)
     float drill_spent;       // elixir the defender played during the drill
     float last_drill_spent;
+    float drill_s_ema;       // live EMA of focus-side drill score
+    float drill_spent_ema;   // live EMA of defender elixir spent per drill
+    int s0_spell_casts;      // side 0 valued spells settled this match
+    int s0_spell_whiffs;     // side 0 0-hit spells this match
+    float s0_spell_net;      // side 0 sum(value - cost) of spells this match
     float deploy_delay;
     float deploy_delay_min, deploy_delay_max; // per side, per match (default deploy_delay)
     float side_delay[2];
@@ -912,6 +942,13 @@ static inline void ego_to_world(int owner, float ex, float ey, float* wx, float*
 
 static inline void world_to_ego(int owner, float wx, float wy, float* ex, float* ey) {
     ego_to_world(owner, wx, wy, ex, ey);
+}
+
+static inline int c26_mirror_cell(int cell, int mx) {
+    if (!mx) return cell;
+    int gx = cell % GRID_X;
+    int gy = cell / GRID_X;
+    return gy * GRID_X + (GRID_X - 1 - gx);
 }
 
 static inline int world_to_ego_cell(int owner, float wx, float wy) {
@@ -1290,6 +1327,17 @@ static void compute_action_mask(const Clash26* env, int owner, unsigned char* ma
         }
         mask[1 + s] = (unsigned char)any;
     }
+    if (env->mirror_x[owner]) {
+        unsigned char* tdst = mask + CARD_ACT_N;
+        for (int gy = 0; gy < GRID_Y; gy++) {
+            unsigned char* row = tdst + gy * GRID_X;
+            for (int gx = 0; gx < GRID_X / 2; gx++) {
+                unsigned char tmp_b = row[gx];
+                row[gx] = row[GRID_X - 1 - gx];
+                row[GRID_X - 1 - gx] = tmp_b;
+            }
+        }
+    }
 }
 
 static void add_fx(Clash26* env, float x, float y, float r, int kind) {
@@ -1467,19 +1515,19 @@ static void init_side_level(Clash26* env, int owner, int deck_id, int lmode) {
     // Configure authentic Clash Royale card & tower levels (default 11 = Tournament Standard).
     int tlvl = 11;
     if (lmode == -1) {
-        // Custom underdog profile (the user's deck, 2026-11-28): Giant 4, Musk 5, Skel 2, Arrows 6, Archers 4,
-        // Valk 5, Minions 1, Fireball 4 (Tower 4). Keep in sync with USER_LEVELS in deploy/clash26/obs.py.
+        // Custom user profile (2026-12-01): Giant 7, Musk 5, Skel 5, Arrows 6, Archers 4,
+        // Valk 5, Minions 5, Fireball 4 (Tower 4).
         tlvl = 4;
         for (int c = 0; c < NUM_UNIT_TYPES; c++) {
             s->card_scale[c] = CARD_LVL_SCALE[4];
         }
-        s->card_scale[CARD_GIANT]    = CARD_LVL_SCALE[4];
+        s->card_scale[CARD_GIANT]    = CARD_LVL_SCALE[7];
         s->card_scale[CARD_MUSK]     = CARD_LVL_SCALE[5];
-        s->card_scale[CARD_SKEL]     = CARD_LVL_SCALE[2];
+        s->card_scale[CARD_SKEL]     = CARD_LVL_SCALE[5];
         s->card_scale[CARD_ARROWS]   = CARD_LVL_SCALE[6];
         s->card_scale[CARD_ARCHERS]  = CARD_LVL_SCALE[4];
         s->card_scale[CARD_VALK]     = CARD_LVL_SCALE[5];
-        s->card_scale[CARD_MINIONS]  = CARD_LVL_SCALE[1];
+        s->card_scale[CARD_MINIONS]  = CARD_LVL_SCALE[5];
         s->card_scale[CARD_FIREBALL] = CARD_LVL_SCALE[4];
     } else if (lmode == -4) {
         // Domain-randomized levels around the user's: tower Lv 3..6, each card Lv 2..7.
@@ -1781,9 +1829,23 @@ static inline void c26_spell_end(Clash26* env) {
     env->spell_acc = NULL;
 }
 
+static inline float c26_spell_whiff_pen(const Clash26* env) {
+    return (env->spell_whiff_penalty > 0.0f) ? env->spell_whiff_penalty : SPELL_WHIFF_PENALTY;
+}
+
 static void c26_spell_settle(Clash26* env, int owner, int cid, float value,
         float* penalty_p0, float* penalty_p1) {
-    if (env->spell_value_scale <= 0.0f || cid < 0 || cid >= NUM_CARDS || !c26_spell_valued(cid)) {
+    if (cid < 0 || cid >= NUM_CARDS || !c26_spell_valued(cid)) {
+        return;
+    }
+    if (owner == 0) {
+        env->s0_spell_casts += 1;
+        if (value <= 1e-5f) {
+            env->s0_spell_whiffs += 1;
+        }
+        env->s0_spell_net += (value - CARDS[cid].cost);
+    }
+    if (env->spell_value_scale <= 0.0f) {
         return;
     }
     float bonus = env->spell_value_scale * (value - CARDS[cid].cost);
@@ -2019,7 +2081,7 @@ static void cast_zap(Clash26* env, int owner, float wx, float wy,
         }
     }
     if (hits == 0) {
-        add_owner_penalty(owner, -SPELL_WHIFF_PENALTY, penalty_p0, penalty_p1);
+        add_owner_penalty(owner, -c26_spell_whiff_pen(env), penalty_p0, penalty_p1);
     }
 }
 
@@ -2083,7 +2145,7 @@ static void cast_lightning(Clash26* env, int owner, float wx, float wy,
         }
     }
     if (hits == 0) {
-        add_owner_penalty(owner, -SPELL_WHIFF_PENALTY, penalty_p0, penalty_p1);
+        add_owner_penalty(owner, -c26_spell_whiff_pen(env), penalty_p0, penalty_p1);
     }
 }
 
@@ -2880,7 +2942,7 @@ static void step_physics(Clash26* env, float dt, float* penalty_p0, float* penal
             c26_spell_end(env);
             c26_spell_settle(env, hit.owner, hit.src_card, val, penalty_p0, penalty_p1);
             if (hits == 0) {
-                add_owner_penalty(hit.owner, -SPELL_WHIFF_PENALTY, penalty_p0, penalty_p1);
+                add_owner_penalty(hit.owner, -c26_spell_whiff_pen(env), penalty_p0, penalty_p1);
             }
         } else if (hit.kind == 2) {
             add_fx(env, hit.tx, hit.ty, hit.radius, 3);
@@ -2971,7 +3033,7 @@ static void step_physics(Clash26* env, float dt, float* penalty_p0, float* penal
         c26_spell_end(env);
         if (lw->dist_left <= 0.0f || lw->y < 0.0f || lw->y > ARENA_H) {
             if (!lw->hit_any) {
-                add_owner_penalty(lw->owner, -SPELL_WHIFF_PENALTY, penalty_p0, penalty_p1);
+                add_owner_penalty(lw->owner, -c26_spell_whiff_pen(env), penalty_p0, penalty_p1);
             }
             c26_spell_settle(env, lw->owner, CARD_LOG, lw->spell_val, penalty_p0, penalty_p1);
             env->logs[i] = env->logs[--env->n_logs];
@@ -3011,7 +3073,7 @@ static void step_physics(Clash26* env, float dt, float* penalty_p0, float* penal
             }
             if (z->timer <= 1e-5f) {
                 if (!z->hit_any) {
-                    add_owner_penalty(z->owner, -SPELL_WHIFF_PENALTY, penalty_p0, penalty_p1);
+                    add_owner_penalty(z->owner, -c26_spell_whiff_pen(env), penalty_p0, penalty_p1);
                 }
                 c26_spell_settle(env, z->owner, z->src_card, z->spell_val, penalty_p0, penalty_p1);
                 env->zones[i] = env->zones[--env->n_zones];
@@ -3099,8 +3161,9 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
     obs[o++] = c26_obs((float)opp->crowns / 3.0f);
     obs[o++] = c26_obs((float)me->towers[TOWER_KING].active);
     obs[o++] = c26_obs((float)opp->towers[TOWER_KING].active);
-    obs[o++] = c26_obs((float)ego_pocket_left_open(env, owner));
-    obs[o++] = c26_obs((float)ego_pocket_right_open(env, owner));
+    int mx = env->mirror_x[owner];
+    obs[o++] = c26_obs((float)(mx ? ego_pocket_right_open(env, owner) : ego_pocket_left_open(env, owner)));
+    obs[o++] = c26_obs((float)(mx ? ego_pocket_left_open(env, owner) : ego_pocket_right_open(env, owner)));
     obs[o++] = c26_obs(me->belief_elixir_hi / MAX_ELIXIR);
     obs[o++] = c26_obs((me->belief_elixir_hi - me->belief_elixir_lo) / MAX_ELIXIR);
     obs[o++] = c26_obs(c26_clamp(me->overflow_timer / 4.0f, 0.0f, 1.0f));
@@ -3120,8 +3183,8 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
     }
 
     // 2. Ego-aligned Towers (12)
-    int ml = (owner == 0) ? TOWER_LEFT : TOWER_RIGHT;
-    int mr = (owner == 0) ? TOWER_RIGHT : TOWER_LEFT;
+    int ml = ((owner == 0) ^ mx) ? TOWER_LEFT : TOWER_RIGHT;
+    int mr = ((owner == 0) ^ mx) ? TOWER_RIGHT : TOWER_LEFT;
     const Tower* tlist[6] = {
         &me->towers[ml], &me->towers[mr], &me->towers[TOWER_KING],
         &opp->towers[ml], &opp->towers[mr], &opp->towers[TOWER_KING]
@@ -3160,6 +3223,7 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
     float ent_ey[2][MAX_UNITS];
     int ent_cnt[2] = {0, 0};
     float vsign = (owner == 0) ? 1.0f : -1.0f;
+    float vx_sign = mx ? -vsign : vsign;
     for (int i = 0; i < env->units_hi; i++) {
         const Unit* u = &env->units[i];
         if (!u->alive || (u->hidden && u->owner != owner)) {
@@ -3167,6 +3231,7 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
         }
         float ex, ey;
         world_to_ego(owner, u->x, u->y, &ex, &ey);
+        if (mx) ex = ARENA_W - ex;
         int gx = (int)(ex * ((float)GRID_X / ARENA_W));
         int gy = (int)(ey * ((float)GRID_Y / ARENA_H));
         if (gx < 0) gx = 0;
@@ -3238,7 +3303,7 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
             dst[8] = c26_obs((cs->splash_rad > 0.0f) ? 1.0f : 0.0f);
             dst[9] = c26_obs(u->deploy_timer / 3.5f);
             dst[10] = c26_obs((u->freeze_timer > 0.0f) ? 1.0f : ((u->slow_timer > 0.0f) ? 0.5f : 0.0f));
-            dst[11] = c26_obs((u->vx * vsign) / 3.0f);
+            dst[11] = c26_obs((u->vx * vx_sign) / 3.0f);
             dst[12] = c26_obs((u->vy * vsign) / 3.0f);
             dst[13] = c26_obs(spec);
         }
@@ -3248,17 +3313,17 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
         if (pr->kind != 1 && pr->kind != 4) {
             continue;
         }
-        int cell = world_to_ego_cell(owner, pr->tx, pr->ty);
+        int cell = c26_mirror_cell(world_to_ego_cell(owner, pr->tx, pr->ty), mx);
         c26_obs_add(&grid[7 * GRID_CELLS + cell], (pr->owner == owner) ? 1.0f : -1.0f);
     }
     for (int i = 0; i < env->n_logs; i++) {
         const LogWave* lw = &env->logs[i];
-        int cell = world_to_ego_cell(owner, lw->x, lw->y);
+        int cell = c26_mirror_cell(world_to_ego_cell(owner, lw->x, lw->y), mx);
         c26_obs_add(&grid[7 * GRID_CELLS + cell], (lw->owner == owner) ? 0.5f : -0.5f);
     }
     for (int i = 0; i < env->n_zones; i++) {
         const AreaZone* z = &env->zones[i];
-        int cell = world_to_ego_cell(owner, z->x, z->y);
+        int cell = c26_mirror_cell(world_to_ego_cell(owner, z->x, z->y), mx);
         c26_obs_add(&grid[7 * GRID_CELLS + cell], (z->owner == owner) ? 0.75f : -0.75f);
     }
     for (int i = 0; i < env->n_pending; i++) {
@@ -3266,7 +3331,7 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
         if (pp->owner != owner) {
             continue;
         }
-        int cell = world_to_ego_cell(owner, pp->wx, pp->wy);
+        int cell = c26_mirror_cell(world_to_ego_cell(owner, pp->wx, pp->wy), mx);
         c26_obs_add(&grid[7 * GRID_CELLS + cell], 0.25f);
     }
 
@@ -3281,6 +3346,26 @@ static void compute_obs_for_side(const Clash26* env, int owner, obs_t* obs) {
     if (env->drill_end > 0.0f) {
         tail[OBS_CYCLE] = c26_obs(c26_clamp((env->drill_end - env->match_time) / 20.0f, 0.0f, 1.0f));
     }
+#ifdef CLASH26_V6
+    {
+        // Privileged opponent state (84 floats) — read ONLY by the v6 Asymmetric Critic!
+        obs_t* priv = obs + OBS_BASE_SIZE;
+        float opp_pend_cnt = 0.0f, opp_pend_elix = 0.0f;
+        for (int i = 0; i < env->n_pending; i++) {
+            if (env->pending[i].owner == 1 - owner) {
+                opp_pend_cnt += 1.0f;
+                opp_pend_elix += env->pending[i].cost;
+            }
+        }
+        priv[0] = c26_obs(opp->elixir / MAX_ELIXIR);
+        priv[1] = c26_obs(c26_clamp(opp->overflow_timer / 4.0f, 0.0f, 1.0f));
+        priv[2] = c26_obs(opp_pend_cnt / 4.0f);
+        priv[3] = c26_obs(opp_pend_elix / MAX_ELIXIR);
+        for (int s = 0; s < 5; s++) {
+            write_card_sem_features(priv + 4 + s * CARD_SEM_FEAT, env, 1 - owner, opp->deck[s]);
+        }
+    }
+#endif
 }
 
 static void sync_obs_and_masks(Clash26* env) {
@@ -3721,6 +3806,12 @@ static int rand_deck(Clash26* env) {
     return (int)(rand_r(&env->rng) % NUM_DECKS);
 }
 
+static int rand_hard_arch_deck(Clash26* env) {
+    // 5 hardest competitive meta decks vs GIANTBEAT: PEKKABS(5), ARENAWITCH(13), ARENABAIT(11), XBOW30(2), LOGBAIT(1)
+    static const int HARD[5] = { 5, 13, 11, 2, 1 };
+    return HARD[rand_r(&env->rng) % 5u];
+}
+
 static void pick_match_decks(Clash26* env, int* d0, int* d1) {
     if (env->p0_deck >= 0 && env->p1_deck >= 0) {
         *d0 = env->p0_deck;
@@ -3729,11 +3820,11 @@ static void pick_match_decks(Clash26* env, int* d0, int* d1) {
     }
     if (env->p0_deck >= 0) {
         *d0 = env->p0_deck;
-        *d1 = rand_deck(env);
+        *d1 = (env->p1_deck == -2) ? rand_hard_arch_deck(env) : rand_deck(env);
         return;
     }
     if (env->p1_deck >= 0) {
-        *d0 = rand_deck(env);
+        *d0 = (env->p0_deck == -2) ? rand_hard_arch_deck(env) : rand_deck(env);
         *d1 = env->p1_deck;
         return;
     }
@@ -3823,6 +3914,40 @@ static void c26_ready_side_units(Clash26* env, int owner) {
     }
 }
 
+// Move `cid` into `s`'s 4-card hand (deck[0..3]) if it is currently in the cycle queue.
+static void c26_scen_to_hand(Clash26* env, Side* s, int cid) {
+    for (int i = HAND_N; i < DECK_N; i++) {
+        if (s->deck[i] == cid) {
+            int h = (int)(rand_r(&env->rng) % HAND_N);
+            s->deck[i] = s->deck[h];
+            s->deck[h] = (int8_t)cid;
+            return;
+        }
+    }
+}
+
+// Mark `cid` as just played by `actor`: send it to the back of `actor`'s cycle and update
+// the opponent's FAIR cycle tracker (`opp_revealed = 1`, `opp_cycle_dist = 4`).
+static void c26_scen_mark_played(Clash26* env, int actor, int cid) {
+    if (cid < 0 || cid >= NUM_CARDS) {
+        return;
+    }
+    c26_card_to_back(&env->sides[actor], cid);
+    Side* obs_side = &env->sides[1 - actor];
+    for (int c = 0; c < NUM_CARDS; c++) {
+        if (obs_side->opp_cycle_dist[c] > 0) {
+            obs_side->opp_cycle_dist[c] -= 1;
+        }
+    }
+    if (!obs_side->opp_revealed[cid]) {
+        obs_side->opp_revealed[cid] = 1;
+        if (obs_side->opp_rev_cnt < DECK_N) {
+            obs_side->opp_rev_cnt += 1;
+        }
+    }
+    obs_side->opp_cycle_dist[cid] = 4;
+}
+
 // Spawn a card for `owner` at ego (ex, ey), already deployed, and send it to the back of the
 // cycle (it was "just played").
 static void c26_scen_place(Clash26* env, int owner, int cid, float ex, float ey) {
@@ -3852,6 +3977,37 @@ static void c26_scen_place_hp(Clash26* env, int owner, int cid, float ex, float 
 static int c26_is_troop_card(int cid) {
     return !(CARDS[cid].flags & (F_SPELL | F_BUILDING)) && !CARD_EXT[cid].champion
         && CARD_EXT[cid].kind != CK_MIRROR;
+}
+
+static int c26_bait_pair_matches(int punish, int counter) {
+    const CardSpec* cp = &CARDS[punish];
+    const CardSpec* cc = &CARDS[counter];
+    // 1. Air swarms / air punish (Minions, Minion Horde, Bats): countered by air-hitting spells.
+    if (punish == CARD_MINIONS || punish == CARD_MINION_HORDE || punish == CARD_BATS) {
+        return (counter == CARD_ARROWS || counter == CARD_ZAP || counter == CARD_GIANT_SNOWBALL
+            || counter == CARD_FIREBALL || counter == CARD_POISON || counter == CARD_TORNADO
+            || ((cc->flags & (F_SPELL | F_ATK_AIR)) == (F_SPELL | F_ATK_AIR) && cc->cost <= 4.0f));
+    }
+    // 2. Ground spell-bait (Goblin Barrel, Gob Gang, Skarmy, Princess, Wall Breakers, swarms).
+    if (punish == CARD_GBARREL || punish == CARD_GGANG || punish == CARD_SKARMY
+            || punish == CARD_PRINCESS || punish == CARD_WBREAK
+            || (!(cp->flags & (F_SPELL | F_BUILDING | F_AIR)) && cp->count >= 3 && cp->cost >= 2.0f)) {
+        return (counter == CARD_LOG || counter == CARD_ARROWS || counter == CARD_ZAP
+            || counter == CARD_GIANT_SNOWBALL || counter == CARD_FIREBALL || counter == CARD_POISON
+            || ((cc->flags & F_SPELL) && cc->cost <= 4.0f));
+    }
+    // 3. Building-targeters (Giant, Hog, Balloon, RG, Ram, Golem): countered by buildings or heavy tank killers.
+    if ((cp->flags & F_TGT_BLDG) && c26_is_troop_card(punish)) {
+        return ((cc->flags & F_BUILDING)
+            || counter == CARD_PEKKA || counter == CARD_MPEKKA || counter == CARD_BARBS
+            || counter == CARD_SKARMY || counter == CARD_TORNADO);
+    }
+    // 4. Ranged support glass cannons (Musketeer, Wizard, Witch, Archers): countered by medium/heavy spells.
+    if ((cp->flags & F_RANGED) && c26_is_troop_card(punish) && cp->cost >= 3.0f && cp->hp < 1200.0f) {
+        return (counter == CARD_FIREBALL || counter == CARD_POISON
+            || counter == CARD_LIGHTNING || counter == CARD_ROCKET);
+    }
+    return 0;
 }
 
 static void c26_kill_tower(Clash26* env, int victim, int t) {
@@ -4113,12 +4269,120 @@ static void c26_apply_scenario(Clash26* env) {
             }
         }
         // a's tower on that lane took some of the push; d's is often untouched.
-        int t_lane = (lane < ARENA_W * 0.5f) ? 0 : 1;
+        // lane is a's ego x; convert to world x so a==1 damages the same lane its defenders sit in.
+        float wx_lane = (a == 0) ? lane : (ARENA_W - lane);
+        int t_lane = (wx_lane < ARENA_W * 0.5f) ? TOWER_LEFT : TOWER_RIGHT;
         Tower* at = &sa->towers[t_lane];
         if (c26_frand(env) < 0.6f) {
             at->hp = at->max_hp * (0.4f + 0.6f * c26_frand(env));
         }
         env->match_time = 165.0f * c26_frand(env);
+    } else if (k == C26_SCEN_BAIT) {
+        // Bait / Counter-Out-of-Cycle Punish: `d` just spent a key counter spell or building
+        // (e.g. Arrows on Archers, Log on Princess, Cannon/PEKKA out of cycle), so `counter`
+        // sits at the very back of `d`'s cycle (visible in `a`'s fair tracker at dist=4),
+        // while `a` holds the matching punish card in hand (e.g. Minions, Goblin Barrel,
+        // Giant/Hog) with elixir ready to punish immediately.
+        int pairs_p[32], pairs_c[32], np = 0;
+        for (int i = 0; i < DECK_N && np < 32; i++) {
+            int p_cid = sa->deck[i];
+            for (int j = 0; j < DECK_N && np < 32; j++) {
+                int c_cid = sd->deck[j];
+                if (c26_bait_pair_matches(p_cid, c_cid)) {
+                    pairs_p[np] = p_cid;
+                    pairs_c[np] = c_cid;
+                    np++;
+                }
+            }
+        }
+        if (np == 0) {
+            env->scen_type = 0;
+            return;
+        }
+        int pick = (int)(rand_r(&env->rng) % (unsigned)np);
+        int punish = pairs_p[pick];
+        int counter = pairs_c[pick];
+        // Reveal 2-3 other cards of `d` first so `a`'s mid-game cycle tracker looks natural.
+        int n_rev = 2 + (int)(rand_r(&env->rng) & 1u);
+        for (int r = 0; r < n_rev; r++) {
+            int oc = sd->deck[(r + 1) % DECK_N];
+            if (oc != counter) {
+                c26_scen_mark_played(env, d, oc);
+            }
+        }
+        // `d` JUST spent `counter`: send to back of `d`'s cycle and mark dist=4 in `a`'s tracker.
+        c26_scen_mark_played(env, d, counter);
+        c26_scen_to_hand(env, sa, punish);
+        // Optional live push/remnant (45%): damaged friendly tank/mini-tank crossing mid-lane
+        // so the agent learns BOTH naked bridge punish (Barrel/Minions) and supported punish.
+        if (c26_frand(env) < 0.45f) {
+            int tank = -1;
+            float best_hp = 0.0f;
+            for (int i = 0; i < DECK_N; i++) {
+                int cid = sa->deck[i];
+                if (cid == punish || !c26_is_troop_card(cid) || CARDS[cid].hp < 1200.0f) {
+                    continue;
+                }
+                if (CARDS[cid].hp > best_hp) {
+                    best_hp = CARDS[cid].hp;
+                    tank = cid;
+                }
+            }
+            if (tank >= 0) {
+                float lane = (rand_r(&env->rng) & 1u) ? 3.5f : 14.5f;
+                c26_scen_place_hp(env, a, tank, lane + (c26_frand(env) - 0.5f) * 1.5f,
+                    12.5f + 3.0f * c26_frand(env), 0.45f + 0.40f * c26_frand(env));
+                c26_scen_mark_played(env, a, tank);
+            }
+        }
+        sa->elixir = fminf(MAX_ELIXIR,
+            fmaxf(CARDS[punish].cost + 1.5f, 4.5f) + 3.5f * c26_frand(env));
+        sd->elixir = c26_clamp(
+            sa->elixir - CARDS[counter].cost + (c26_frand(env) - 0.5f) * 3.0f, 0.5f, 7.5f);
+        env->match_time = 20.0f + 150.0f * c26_frand(env);
+    } else if (k == C26_SCEN_PUNISH) {
+        // Overcommit / Elixir-Advantage Punish: `d` just invested heavily (dropped an
+        // expensive unit in the back) leaving `d` at 0.5-3.0 elixir, while `a` holds
+        // 7.5-10.0 elixir (+5..+9 lead) and an offensive threat in hand to punish now.
+        int heavy = -1;
+        float best_cost = 0.0f;
+        for (int i = 0; i < DECK_N; i++) {
+            int cid = sd->deck[i];
+            if (!c26_is_troop_card(cid)) {
+                continue;
+            }
+            float w = CARDS[cid].cost + (CARDS[cid].hp > 2000.0f ? 2.0f : 0.0f);
+            if (CARDS[cid].cost >= 3.0f && w > best_cost) {
+                best_cost = w;
+                heavy = cid;
+            }
+        }
+        if (heavy < 0) {
+            env->scen_type = 0;
+            return;
+        }
+        float lane = (rand_r(&env->rng) & 1u) ? 3.5f : 14.5f;
+        c26_scen_place(env, d, heavy, lane + (c26_frand(env) - 0.5f) * 1.5f,
+            2.5f + 2.5f * c26_frand(env));
+        c26_scen_mark_played(env, d, heavy);
+        // Put an offensive win-con / punish troop in `a`'s hand if available.
+        int threat = -1;
+        for (int i = 0; i < DECK_N; i++) {
+            int cid = sa->deck[i];
+            if ((CARDS[cid].flags & F_TGT_BLDG) || cid == CARD_GBARREL
+                    || cid == CARD_MINIONS || cid == CARD_MINER) {
+                threat = cid;
+                if (CARDS[cid].flags & F_TGT_BLDG) {
+                    break;
+                }
+            }
+        }
+        if (threat >= 0) {
+            c26_scen_to_hand(env, sa, threat);
+        }
+        sd->elixir = 0.5f + 2.5f * c26_frand(env);
+        sa->elixir = 7.5f + 2.5f * c26_frand(env);
+        env->match_time = 25.0f + 145.0f * c26_frand(env);
     }
     // Beliefs about the opponent's elixir: roughly right after a visible situation.
     for (int s2 = 0; s2 < 2; s2++) {
@@ -4275,14 +4539,44 @@ static void c26_apply_drill(Clash26* env) {
             placed++;
         }
     }
-    if (c26_frand(env) < 0.25f) {        // a defender troop already out near its tower
-        for (int i = 0; i < DECK_N; i++) {
-            int cid = sd->deck[i];
-            if (c26_is_troop_card(cid) && CARDS[cid].cost <= 5) {
-                c26_scen_place_hp(env, d, cid, ARENA_W - lane + (c26_frand(env) - 0.5f) * 3.0f,
-                    4.0f + 5.0f * c26_frand(env), 0.4f + 0.6f * c26_frand(env));
+    float cov_p = (env->drill_covered_frac > 0.0f) ? env->drill_covered_frac : 0.25f;
+    if (c26_frand(env) < cov_p) {        // a defender troop already out near its tower
+        int covered_zero = (env->drill_covered_frac > 0.251f && env->drill_force < 0
+            && c26_frand(env) < 0.50f);
+        if (covered_zero) {
+            // Trim incoming threat HP (40%..75%) so existing defender + tower can cleanly handle it
+            // at 0 extra elixir if the policy avoids over-defending.
+            for (int ui = 0; ui < env->units_hi; ui++) {
+                Unit* u = &env->units[ui];
+                if (u->alive && u->owner == a) {
+                    float f = 0.40f + 0.35f * c26_frand(env);
+                    u->hp = fmaxf(1.0f, u->hp * f);
+                    u->shield *= f;
+                }
+            }
+        }
+        int picked = -1;
+        for (int pass = 0; pass < 2 && picked < 0; pass++) {
+            int off = (int)(rand_r(&env->rng) % DECK_N);
+            for (int i = 0; i < DECK_N; i++) {
+                int cid = sd->deck[(i + off) % DECK_N];
+                if (!c26_is_troop_card(cid) || CARDS[cid].cost > 5) {
+                    continue;
+                }
+                if (pass == 0 && (CARDS[cid].flags & F_TGT_BLDG)) {
+                    continue;
+                }
+                picked = cid;
                 break;
             }
+        }
+        if (picked >= 0) {
+            float hp_f = covered_zero ? (0.75f + 0.25f * c26_frand(env))
+                                      : (0.4f + 0.6f * c26_frand(env));
+            float def_y = covered_zero ? (5.5f + 3.0f * c26_frand(env))
+                                       : (4.0f + 5.0f * c26_frand(env));
+            c26_scen_place_hp(env, d, picked, ARENA_W - lane + (c26_frand(env) - 0.5f) * 3.0f,
+                def_y, hp_f);
         }
     }
     sd->elixir = (c26_frand(env) < 0.3f) ? 3.0f * c26_frand(env) : 3.0f + 7.0f * c26_frand(env);
@@ -4387,6 +4681,8 @@ static void reset_match(Clash26* env) {
         float u = (float)(rand_r(&env->rng) % 10000u) / 10000.0f;
         env->side_delay[sd] = env->deploy_delay_min
             + u * (env->deploy_delay_max - env->deploy_delay_min);
+        env->mirror_x[sd] = (env->mirror_aug && !env->client && sd < env->num_agents)
+            ? (int)(rand_r(&env->rng) & 1u) : 0;
     }
     env->drill_end = 0.0f;
     if (env->drill_force >= 0 || (env->drill_frac > 0.0f && c26_frand(env) < env->drill_frac)) {
@@ -4398,6 +4694,9 @@ static void reset_match(Clash26* env) {
     env->last_potential[1] = state_potential(env, 1);
     env->last_trade = c26_trade_potential(env);
     env->trade_sum0 = 0.0f;
+    env->s0_spell_casts = 0;
+    env->s0_spell_whiffs = 0;
+    env->s0_spell_net = 0.0f;
     if (env->client) {
         env->client->pending_action = -1;
         memset(env->client->fx_t, 0, sizeof(env->client->fx_t));
@@ -4432,7 +4731,7 @@ static void end_match(Clash26* env, int outcome, float pen0, float pen1) {
     float term1 = -term0;
     float sh0 = PBRS_BETA * (0.0f - env->last_potential[0]);
     float sh1 = PBRS_BETA * (0.0f - env->last_potential[1]);
-    float trade = TRADE_REWARD_SCALE * env->sides[0].combat_trade;
+    float trade = env->combat_trade_scale * env->sides[0].combat_trade;
     env->sides[0].combat_trade = 0.0f;
     env->sides[1].combat_trade = 0.0f;
     float anti = 0.5f * ((term0 + sh0) - (term1 + sh1)) + trade;
@@ -4466,6 +4765,11 @@ static void end_match(Clash26* env, int outcome, float pen0, float pen1) {
     env->log.scen_push += env->scen_score[C26_SCEN_PUSH] * env->num_agents;
     env->log.scen_counter += env->scen_score[C26_SCEN_COUNTER] * env->num_agents;
     env->log.drill_def += c26_mean_drill_score(env) * env->num_agents;
+    env->log.spell_casts += (float)env->s0_spell_casts * env->num_agents;
+    env->log.spell_whiffs += (float)env->s0_spell_whiffs * env->num_agents;
+    env->log.spell_net += env->s0_spell_net * env->num_agents;
+    env->log.drill_s += env->drill_s_ema * env->num_agents;
+    env->log.drill_spent += env->drill_spent_ema * env->num_agents;
 
     for (int i = 0; i < env->num_agents; i++) {
         env->log.episode_return += env->episode_return[i];
@@ -4487,7 +4791,7 @@ static void c26_end_drill(Clash26* env, float pen0, float pen1) {
     float term0 = C26_DRILL_TERM * (2.0f * s0 - 1.0f);
     float sh0 = PBRS_BETA * (0.0f - env->last_potential[0]);
     float sh1 = PBRS_BETA * (0.0f - env->last_potential[1]);
-    float trade = TRADE_REWARD_SCALE * env->sides[0].combat_trade;
+    float trade = env->combat_trade_scale * env->sides[0].combat_trade;
     env->sides[0].combat_trade = 0.0f;
     env->sides[1].combat_trade = 0.0f;
     float anti = 0.5f * ((term0 + sh0) - (-term0 + sh1)) + trade;
@@ -4500,6 +4804,8 @@ static void c26_end_drill(Clash26* env, float pen0, float pen1) {
     if (fs < 0 || fs == d) {
         int k = env->drill_threat;
         env->drill_score[k] = 0.97f * env->drill_score[k] + 0.03f * sd;
+        env->drill_s_ema = 0.95f * env->drill_s_ema + 0.05f * sd;
+        env->drill_spent_ema = 0.95f * env->drill_spent_ema + 0.05f * env->drill_spent;
     }
     env->drills_done++;
     if (env->tag > 0) {
@@ -4526,7 +4832,7 @@ static void apply_player_card_tile(Clash26* env, int owner, int card_act, int ti
         return;
     }
     int slot = card_act - 1;
-    int cell = tile_act;
+    int cell = c26_mirror_cell(tile_act, env->mirror_x[owner]);
     int cid = env->sides[owner].deck[slot];
     if (env->sides[owner].elixir + 1e-4f < c26_card_cost(&env->sides[owner], cid)
             || !cell_legal_for_card(env, owner, cid, cell)) {
@@ -4588,10 +4894,10 @@ void puf_step(Clash26* env) {
     }
     env->tick += 1;
 
-    if (env->sides[0].overflow_timer > OVERFLOW_GRACE_SEC) {
+    if (env->sides[0].overflow_timer > env->overflow_grace_sec + 1e-4f) {
         pen0 -= OVERFLOW_PENALTY_STEP;
     }
-    if (env->sides[1].overflow_timer > OVERFLOW_GRACE_SEC) {
+    if (env->sides[1].overflow_timer > env->overflow_grace_sec + 1e-4f) {
         pen1 -= OVERFLOW_PENALTY_STEP;
     }
 
@@ -4648,7 +4954,7 @@ void puf_step(Clash26* env) {
     float sh1 = PBRS_BETA * (g * cur1 - env->last_potential[1]);
     env->last_potential[0] = cur0;
     env->last_potential[1] = cur1;
-    float trade = TRADE_REWARD_SCALE * env->sides[0].combat_trade;
+    float trade = env->combat_trade_scale * env->sides[0].combat_trade;
     env->sides[0].combat_trade = 0.0f;
     env->sides[1].combat_trade = 0.0f;
     float anti = 0.5f * (sh0 - sh1) + trade;
@@ -5172,16 +5478,31 @@ void puf_init(Env* env, Dict* kwargs) {
     env->scenario_frac = scf ? scf->value : 0.0f;
     DictItem* svs = dict_find(kwargs, "spell_value_scale");
     env->spell_value_scale = svs ? svs->value : 0.0f;
+    DictItem* swp = dict_find(kwargs, "spell_whiff_penalty");
+    env->spell_whiff_penalty = swp ? swp->value : SPELL_WHIFF_PENALTY;
     DictItem* tvs = dict_find(kwargs, "trade_value_scale");
     env->trade_value_scale = tvs ? tvs->value : 0.0f;
+    DictItem* cts = dict_find(kwargs, "combat_trade_scale");
+    env->combat_trade_scale = cts ? cts->value : TRADE_REWARD_SCALE;
+    DictItem* ogs = dict_find(kwargs, "overflow_grace_sec");
+    env->overflow_grace_sec = ogs ? ogs->value : OVERFLOW_GRACE_SEC;
+    DictItem* ma = dict_find(kwargs, "mirror_aug");
+    env->mirror_aug = ma ? (int)ma->value : 0;
+    env->mirror_x[0] = env->mirror_x[1] = 0;
     DictItem* pg = dict_find(kwargs, "pbrs_gamma");
     env->pbrs_gamma = pg ? pg->value : 0.0f;
+    assert(env->combat_trade_scale >= 0.0f && "clash26 combat_trade_scale must be >= 0");
+    assert(env->overflow_grace_sec >= 0.0f && "clash26 overflow_grace_sec must be >= 0");
     DictItem* dfr = dict_find(kwargs, "drill_frac");
     env->drill_frac = dfr ? dfr->value : 0.0f;
     DictItem* dw2 = dict_find(kwargs, "drill_wave2");
     env->drill_wave2 = dw2 ? dw2->value : 0.0f;
     DictItem* dbd = dict_find(kwargs, "drill_board");
     env->drill_board = dbd ? dbd->value : 1.0f;
+    DictItem* dcf = dict_find(kwargs, "drill_covered_frac");
+    env->drill_covered_frac = dcf ? dcf->value : 0.25f;
+    env->drill_s_ema = 0.5f;
+    env->drill_spent_ema = 3.0f;
     DictItem* dfo = dict_find(kwargs, "drill_force");
     env->drill_force = dfo ? (int)dfo->value : -1;
     DictItem* dsi = dict_find(kwargs, "drill_side");
@@ -5211,10 +5532,10 @@ void puf_init(Env* env, Dict* kwargs) {
     assert(env->bot_policy >= -1 && env->bot_policy < NUM_BOT_POLICIES
         && "clash26 bot_policy must be -1..3");
     env->active_bot_policy = (env->bot_policy >= 0) ? env->bot_policy : BOT_META_PRO;
-    assert(env->p0_deck >= -1 && env->p0_deck < NUM_DECKS
-        && "clash26 p0_deck must be -1..NUM_DECKS-1");
-    assert(env->p1_deck >= -1 && env->p1_deck < NUM_DECKS
-        && "clash26 p1_deck must be -1..NUM_DECKS-1");
+    assert(env->p0_deck >= -2 && env->p0_deck < NUM_DECKS
+        && "clash26 p0_deck must be -2..NUM_DECKS-1");
+    assert(env->p1_deck >= -2 && env->p1_deck < NUM_DECKS
+        && "clash26 p1_deck must be -2..NUM_DECKS-1");
     assert(((env->p0_level >= 1 && env->p0_level <= 15) || (env->p0_level <= -1 && env->p0_level >= -4))
         && "clash26 p0_level must be 1..15, -1 (custom underdog), -2 (overleveled rand), -3 (symmetrized self-play) or -4 (randomized around the user)");
     assert(((env->p1_level >= 1 && env->p1_level <= 15) || (env->p1_level <= -1 && env->p1_level >= -4))
@@ -5255,5 +5576,10 @@ void puf_log(Log* log, Dict* out) {
     dict_set(out, "scen_push", log->scen_push);
     dict_set(out, "scen_counter", log->scen_counter);
     dict_set(out, "drill_def", log->drill_def);
+    dict_set(out, "spell_casts", log->spell_casts);
+    dict_set(out, "spell_whiffs", log->spell_whiffs);
+    dict_set(out, "spell_net", log->spell_net);
+    dict_set(out, "drill_s", log->drill_s);
+    dict_set(out, "drill_spent", log->drill_spent);
     dict_set(out, "n", log->n);
 }

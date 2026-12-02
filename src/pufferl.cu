@@ -308,6 +308,7 @@ typedef struct {
     long total_timesteps;
     float max_grad_norm;
     float clip_coef;
+    float dual_clip_coef;
     float vf_clip_coef;
     float vf_coef;
     float ent_coef;
@@ -1622,7 +1623,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             pufferl->act_sizes, pufferl->losses,
             hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
             pufferl->ppo_bufs.ent_coef,
-            pufferl->ppo_bufs, pufferl->is_continuous, stream);
+            pufferl->ppo_bufs, pufferl->is_continuous, stream,
+            hypers->dual_clip_coef);
 
         Float grad_logits = pufferl->ppo_bufs.grad_logits;
         Float grad_logstd = pufferl->is_continuous
@@ -1873,6 +1875,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .total_timesteps = puf_ini_get(ini, "train", "total_timesteps"),
         .max_grad_norm = puf_ini_get(ini, "train", "max_grad_norm"),
         .clip_coef = puf_ini_get(ini, "train", "clip_coef"),
+        .dual_clip_coef = puf_ini_get(ini, "train", "dual_clip_coef"),
         .vf_clip_coef = puf_ini_get(ini, "train", "vf_clip_coef"),
         .vf_coef = puf_ini_get(ini, "train", "vf_coef"),
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
@@ -2595,6 +2598,7 @@ typedef struct {
 // One historical opponent ↔ policies[policy_idx] (env tag == policy_idx).
 typedef struct {
     int policy_idx;
+    int pool_idx;
     long opp_started_step;
 } SelfplayHist;
 
@@ -2604,25 +2608,95 @@ typedef struct {
     long opp_timeout_steps;
     unsigned int rng;
     char (*pool)[SELFPLAY_PATH_MAX];
+    float* pool_wr;     // EMA winrate of policies[0] vs each pool entry (PFSP)
+    float pfsp_power;   // 0 = uniform; >0 = AlphaStar PFSP (70% hard (1-wr)^p + 30% var wr*(1-wr))
     int pool_size;
     int freeze_pool;    // 1: opponents only from load_enemy_model_path (exploiter training)
     SelfplayHist hist[SELFPLAY_MAX_HIST];
 } Selfplay;
 
-void selfplay_add_checkpoint(Selfplay* sp, const char* path) {
+int selfplay_find_checkpoint(const Selfplay* sp, const char* path) {
     for (int i = 0; i < sp->pool_size; i++) {
-        if (strcmp(sp->pool[i], path) == 0) return;
+        if (strcmp(sp->pool[i], path) == 0) return i;
     }
-    if (sp->pool_size == sp->max_size) {
-        memmove(sp->pool, sp->pool + 1, (sp->max_size - 1) * sizeof(*sp->pool));
-        sp->pool_size--;
-    }
-    snprintf(sp->pool[sp->pool_size++], sizeof(sp->pool[0]), "%s", path);
+    return -1;
 }
 
-const char* selfplay_sample(Selfplay* sp) {
-    int idx = (int)(rand_r(&sp->rng) % (unsigned int)sp->pool_size);
-    return sp->pool[idx];
+int selfplay_add_checkpoint(Selfplay* sp, const char* path) {
+    int existing = selfplay_find_checkpoint(sp, path);
+    if (existing >= 0) return existing;
+    if (sp->pool_size == sp->max_size) {
+        memmove(sp->pool, sp->pool + 1, (sp->max_size - 1) * sizeof(*sp->pool));
+        memmove(sp->pool_wr, sp->pool_wr + 1, (sp->max_size - 1) * sizeof(*sp->pool_wr));
+        sp->pool_size--;
+        for (int s = 0; s < sp->num_hist; s++) {
+            if (sp->hist[s].pool_idx == 0) sp->hist[s].pool_idx = -1;
+            else if (sp->hist[s].pool_idx > 0) sp->hist[s].pool_idx--;
+        }
+    }
+    int idx = sp->pool_size++;
+    snprintf(sp->pool[idx], sizeof(sp->pool[0]), "%s", path);
+    sp->pool_wr[idx] = 0.5f;
+    return idx;
+}
+
+int selfplay_sample_idx(Selfplay* sp) {
+    if (sp->pool_size <= 1) return 0;
+    if (sp->pfsp_power <= 0.0f) {
+        return (int)(rand_r(&sp->rng) % (unsigned int)sp->pool_size);
+    }
+    // AlphaStar PFSP: 70% hard (1 - wr)^p + 30% var wr*(1 - wr).
+    float u_mode = (float)(rand_r(&sp->rng) & 0xFFFFu) / 65536.0f;
+    int use_var = (u_mode >= 0.70f);
+    float total_w = 0.0f;
+    for (int i = 0; i < sp->pool_size; i++) {
+        float wr = sp->pool_wr[i];
+        float w = use_var
+            ? fmaxf(0.02f, wr * (1.0f - wr))
+            : powf(fmaxf(0.05f, 1.0f - wr), sp->pfsp_power);
+        total_w += w;
+    }
+    float target = ((float)(rand_r(&sp->rng) & 0xFFFFu) / 65536.0f) * total_w;
+    float acc = 0.0f;
+    for (int i = 0; i < sp->pool_size; i++) {
+        float wr = sp->pool_wr[i];
+        float w = use_var
+            ? fmaxf(0.02f, wr * (1.0f - wr))
+            : powf(fmaxf(0.05f, 1.0f - wr), sp->pfsp_power);
+        acc += w;
+        if (target <= acc) return i;
+    }
+    return sp->pool_size - 1;
+}
+
+static void selfplay_update_wr(Selfplay* sp, VecEnv* vec, float frozen_pct) {
+    if (sp->pfsp_power <= 0.0f || PUF_BACKEND == PUF_GPU || sp->num_hist <= 0) return;
+    Log slot_logs[SELFPLAY_MAX_HIST];
+    memset(slot_logs, 0, sizeof(slot_logs));
+    for (int buf = 0; buf < vec->buffers; buf++) {
+        int env_start = vec->env_starts[buf];
+        int env_count = vec->env_counts[buf];
+        int frozen_start = env_count - (int)(frozen_pct * env_count);
+        for (int e = frozen_start; e < env_count; e++) {
+            int s = (e - frozen_start) % sp->num_hist;
+            log_accum((float*)&slot_logs[s], &vec->envs[env_start + e].log, 0);
+        }
+    }
+    for (int s = 0; s < sp->num_hist; s++) {
+        int pidx = sp->hist[s].pool_idx;
+        if (pidx < 0 || pidx >= sp->pool_size || slot_logs[s].n <= 0.0f) continue;
+        Dict d = {0};
+        puf_log(&slot_logs[s], &d);
+        DictItem* item = dict_find(&d, "policy_0_score");
+        if (!item) item = dict_find(&d, "perf");
+        if (item) {
+            float wr = (float)(item->value / slot_logs[s].n);
+            if (wr < 0.0f) wr = 0.0f;
+            if (wr > 1.0f) wr = 1.0f;
+            sp->pool_wr[pidx] = 0.85f * sp->pool_wr[pidx] + 0.15f * wr;
+        }
+        dict_clear(&d);
+    }
 }
 
 typedef struct {
@@ -3130,6 +3204,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         assert(selfplay.max_size > 0 && "selfplay.max_size must be positive");
         selfplay.pool = (char (*)[SELFPLAY_PATH_MAX])calloc(
             selfplay.max_size, sizeof(*selfplay.pool));
+        selfplay.pool_wr = (float*)calloc(selfplay.max_size, sizeof(float));
+        DictItem* pp = dict_find(puf_ini_section(ini, "selfplay", 0), "pfsp_power");
+        selfplay.pfsp_power = pp ? (float)pp->value : 0.0f;
         selfplay.opp_timeout_steps = puf_ini_get(ini, "selfplay", "opp_timeout_steps");
         selfplay.rng = puf_ini_get(ini, "selfplay", "seed") + pufferl->hypers.rank;
         long current_step = pufferl->global_step * pufferl->hypers.world_size;
@@ -3145,7 +3222,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         if (!selfplay.freeze_pool) {
             selfplay_add_checkpoint(&selfplay, initial_checkpoint);
         }
-        char seed_paths[SELFPLAY_MAX_HIST][SELFPLAY_PATH_MAX];
+        int seed_idxs[SELFPLAY_MAX_HIST];
         int n_seeds = 0;
         if (enemy_seed) {
             char list_copy[4096];
@@ -3156,18 +3233,17 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                 while (*tok == ' ') tok++;
                 if (!*tok) continue;
                 printf("Seeding selfplay opponent pool with %s\n", tok);
-                selfplay_add_checkpoint(&selfplay, tok);
+                int pidx = selfplay_add_checkpoint(&selfplay, tok);
                 if (n_seeds < SELFPLAY_MAX_HIST) {
-                    snprintf(seed_paths[n_seeds++], SELFPLAY_PATH_MAX, "%s", tok);
+                    seed_idxs[n_seeds++] = pidx;
                 }
             }
         }
         for (int s = 0; s < selfplay.num_hist; s++) {
             SelfplayHist* hist = &selfplay.hist[s];
             hist->policy_idx = s + 1;
-            const char* first_opp = (s < n_seeds)
-                ? seed_paths[s] : selfplay_sample(&selfplay);
-            pufferl_load_policy(pufferl, hist->policy_idx, first_opp);
+            hist->pool_idx = (s < n_seeds) ? seed_idxs[s] : selfplay_sample_idx(&selfplay);
+            pufferl_load_policy(pufferl, hist->policy_idx, selfplay.pool[hist->pool_idx]);
             long stagger = (selfplay.num_hist > 1 && selfplay.opp_timeout_steps > 0)
                 ? (s * selfplay.opp_timeout_steps) / selfplay.num_hist : 0;
             hist->opp_started_step = current_step - stagger;
@@ -3248,9 +3324,16 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             for (int s = 0; s < selfplay.num_hist; s++) {
                 SelfplayHist* hist = &selfplay.hist[s];
                 if (step - hist->opp_started_step >= selfplay.opp_timeout_steps) {
-                    pufferl_load_policy(pufferl, hist->policy_idx,
-                        selfplay_sample(&selfplay));
+                    int next_idx = selfplay_sample_idx(&selfplay);
+                    hist->pool_idx = next_idx;
+                    pufferl_load_policy(pufferl, hist->policy_idx, selfplay.pool[next_idx]);
                     hist->opp_started_step = step;
+                    if (ctx->artifact_owner && selfplay.pfsp_power > 0.0f) {
+                        const char* bn = strrchr(selfplay.pool[next_idx], '/');
+                        printf("[PFSP] slot %d -> %s (wr_ema=%.3f, pool=%d)\n",
+                            hist->policy_idx, bn ? bn + 1 : selfplay.pool[next_idx],
+                            selfplay.pool_wr[next_idx], selfplay.pool_size);
+                    }
                 }
             }
         }
@@ -3274,6 +3357,10 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         dict_set(&new_log, "uptime", now - pufferl->start_time);
         dict_set(&new_log, "epoch", (double)pufferl->epoch);
 
+        if (use_selfplay && selfplay.pfsp_power > 0.0f) {
+            selfplay_update_wr(&selfplay, pufferl->vec,
+                (float)puf_ini_get(ini, "vec", "hist_policy_percent"));
+        }
         vec_log(pufferl->vec, &new_log, 1);
 
         float losses_host[NUM_LOSSES];
@@ -3517,6 +3604,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
     free(log_history.items);
     free(selfplay.pool);
+    free(selfplay.pool_wr);
     return result;
 }
 

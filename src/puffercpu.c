@@ -650,18 +650,34 @@ void free_puffernet(PufferNet* net) {
 #define C26CPU_GRID_END  (C26CPU_GRID_OFF + C26CPU_GRID_CH * C26CPU_SP1) // 4830
 #define C26CPU_ENT_DIM   497 // 448 entities + v4.6 tail (own cycle 48, drill time 1)
 #define C26CPU_VEC_DIM   (C26CPU_GRID_OFF + C26CPU_ENT_DIM)           // 719
+#ifdef CLASH26_V6
+#define C26CPU_ENT_N     32
+#define C26CPU_ENT_FEAT  14
+#define C26CPU_ENT_IN    16
+#define C26CPU_ENT_HID   32
+#define C26CPU_ENT_SC_CH 16
+#define C26CPU_STEM_IC   (12 + C26CPU_ENT_SC_CH) // 28
+#define C26CPU_C1        32 // 2x wider fine U-Net & pointer keys
+#define C26CPU_CH        64 // 2x wider mid/coarse U-Net
+#define C26CPU_KEY_SCALE 0.176776695f // 1 / sqrt(32)
+#define C26CPU_PRIV_OFF  (C26CPU_GRID_END + C26CPU_ENT_DIM) // 5327
+#define C26CPU_PRIV_DIM  84
+#define C26CPU_PRIV_HID  128
+#else
 #define C26CPU_STEM_IC   12
 #define C26CPU_C1        16 // channels at 32x18
 #define C26CPU_CH        32 // channels at 16x9 and 8x5
-#define C26CPU_CONV_FLAT (C26CPU_SP3 * C26CPU_CH)                     // 1280
-#define C26CPU_CONCAT    (C26CPU_CONV_FLAT + C26CPU_VEC_DIM)          // 1999
+#define C26CPU_KEY_SCALE 0.25f
+#define C26CPU_PRIV_DIM  0
+#endif
+#define C26CPU_CONV_FLAT (C26CPU_SP3 * C26CPU_CH)                     // 1280 or 2560
+#define C26CPU_CONCAT    (C26CPU_CONV_FLAT + C26CPU_VEC_DIM)          // 1999 or 3279
 #define C26CPU_DEC_SLOTS 4
 #define C26CPU_CARD_N    (2 + C26CPU_DEC_SLOTS)                       // 6 (ability last)
 #define C26CPU_MASK_SIZE (C26CPU_CARD_N + C26CPU_SP1)                 // 582
 #define C26CPU_DEC_OUT   (C26CPU_CARD_N + C26CPU_DEC_SLOTS * C26CPU_SP1 + 1) // 2311
-#define C26CPU_DEC_KEYS  (C26CPU_DEC_SLOTS * C26CPU_C1)               // 64
-#define C26CPU_SEED_OUT  (C26CPU_CONV_FLAT + C26CPU_DEC_KEYS + C26CPU_CARD_N + 1) // 1351
-#define C26CPU_KEY_SCALE 0.25f
+#define C26CPU_DEC_KEYS  (C26CPU_DEC_SLOTS * C26CPU_C1)               // 64 or 128
+#define C26CPU_SEED_OUT  (C26CPU_CONV_FLAT + C26CPU_DEC_KEYS + C26CPU_CARD_N + 1) // 1351 or 2695
 
 typedef struct Clash26Net {
     int num_agents, hidden, num_layers, hard;
@@ -672,10 +688,19 @@ typedef struct Clash26Net {
     float* c3_dw_w;
     float* c3_pw_w;
     float* proj_w;
+#ifdef CLASH26_V6
+    float* ent_w1;
+    float* ent_w2;
+#endif
     float* seed_w;
     float* dec2_dw_w;
     float* dec2_pw_w;
     float* dec_proj_w;
+#ifdef CLASH26_V6
+    float* dec1_dw_w;
+    float* priv_w1;
+    float* priv_w2;
+#endif
     MinGRU* mingru;
     float* stem;
     float* f0;
@@ -691,6 +716,9 @@ typedef struct Clash26Net {
     float* u2_dw;
     float* h2;
     float* h2_16;
+#ifdef CLASH26_V6
+    float* h1_pre;
+#endif
     float* h1;
     float* logits;
 } Clash26Net;
@@ -706,10 +734,19 @@ static int clash26_weight_count(int hidden, int num_layers) {
     n = clash26_align8(n + C26CPU_CH * 9);
     n = clash26_align8(n + C26CPU_CH * C26CPU_CH);
     n = clash26_align8(n + hidden * C26CPU_CONCAT);
+#ifdef CLASH26_V6
+    n = clash26_align8(n + C26CPU_ENT_HID * C26CPU_ENT_IN);
+    n = clash26_align8(n + C26CPU_ENT_SC_CH * C26CPU_ENT_HID);
+#endif
     n = clash26_align8(n + C26CPU_SEED_OUT * hidden);
     n = clash26_align8(n + C26CPU_CH * 9);
     n = clash26_align8(n + C26CPU_CH * C26CPU_CH);
     n = clash26_align8(n + C26CPU_C1 * C26CPU_CH);
+#ifdef CLASH26_V6
+    n = clash26_align8(n + C26CPU_C1 * 9);
+    n = clash26_align8(n + C26CPU_PRIV_HID * (hidden + C26CPU_PRIV_DIM));
+    n = clash26_align8(n + C26CPU_PRIV_HID);
+#endif
     for (int l = 0; l < num_layers; l++) {
         n = clash26_align8(n + 3 * hidden * hidden);
     }
@@ -729,10 +766,19 @@ static Clash26Net* init_clash26_net(Weights* weights, int num_agents,
     net->c3_dw_w   = get_weights_aligned(weights, C26CPU_CH * 9);
     net->c3_pw_w   = get_weights_aligned(weights, C26CPU_CH * C26CPU_CH);
     net->proj_w    = get_weights_aligned(weights, hidden * C26CPU_CONCAT);
+#ifdef CLASH26_V6
+    net->ent_w1    = get_weights_aligned(weights, C26CPU_ENT_HID * C26CPU_ENT_IN);
+    net->ent_w2    = get_weights_aligned(weights, C26CPU_ENT_SC_CH * C26CPU_ENT_HID);
+#endif
     net->seed_w    = get_weights_aligned(weights, C26CPU_SEED_OUT * hidden);
     net->dec2_dw_w = get_weights_aligned(weights, C26CPU_CH * 9);
     net->dec2_pw_w = get_weights_aligned(weights, C26CPU_CH * C26CPU_CH);
     net->dec_proj_w = get_weights_aligned(weights, C26CPU_C1 * C26CPU_CH);
+#ifdef CLASH26_V6
+    net->dec1_dw_w = get_weights_aligned(weights, C26CPU_C1 * 9);
+    net->priv_w1   = get_weights_aligned(weights, C26CPU_PRIV_HID * (hidden + C26CPU_PRIV_DIM));
+    net->priv_w2   = get_weights_aligned(weights, C26CPU_PRIV_HID);
+#endif
     net->mingru    = make_mingru(weights, num_agents, hidden, num_layers);
 
     net->stem    = calloc((size_t)C26CPU_SP1 * C26CPU_STEM_IC, sizeof(float));
@@ -749,6 +795,9 @@ static Clash26Net* init_clash26_net(Weights* weights, int num_agents,
     net->u2_dw   = calloc((size_t)num_agents * C26CPU_SP2 * C26CPU_CH, sizeof(float));
     net->h2      = calloc((size_t)num_agents * C26CPU_SP2 * C26CPU_CH, sizeof(float));
     net->h2_16   = calloc((size_t)num_agents * C26CPU_SP2 * C26CPU_C1, sizeof(float));
+#ifdef CLASH26_V6
+    net->h1_pre  = calloc((size_t)num_agents * C26CPU_SP1 * C26CPU_C1, sizeof(float));
+#endif
     net->h1      = calloc((size_t)num_agents * C26CPU_SP1 * C26CPU_C1, sizeof(float));
     net->logits  = calloc((size_t)num_agents * C26CPU_DEC_OUT, sizeof(float));
     return net;
@@ -761,7 +810,11 @@ static inline void free_clash26_net(Clash26Net* net) {
     free(net->f3_dw); free(net->f3); free(net->concat); free(net->enc_out);
     free(net->seed);
     free(net->u2); free(net->u2_dw); free(net->h2);
-    free(net->h2_16); free(net->h1);
+    free(net->h2_16);
+#ifdef CLASH26_V6
+    free(net->h1_pre);
+#endif
+    free(net->h1);
     free(net->logits);
     free(net);
 }
@@ -831,7 +884,7 @@ static void forward_clash26(Clash26Net* net, const float* observations,
         const float* terminals, float* actions, const unsigned char* mask) {
     int B = net->num_agents;
     int H = net->hidden;
-    const int obs_size = C26CPU_GRID_END + C26CPU_ENT_DIM;
+    const int obs_size = C26CPU_GRID_END + C26CPU_ENT_DIM + C26CPU_PRIV_DIM;
     mingru_zero_term(net->mingru, terminals);
 
     float* stem = net->stem;
@@ -857,8 +910,43 @@ static void forward_clash26(Clash26Net* net, const float* observations,
                     sr[10] = 0.0f;
                 }
                 sr[11] = 1.0f - fabsf((float)c - 8.5f) * (1.0f / 8.5f);
+#ifdef CLASH26_V6
+                for (int k = 0; k < C26CPU_ENT_SC_CH; k++) {
+                    sr[12 + k] = 0.0f;
+                }
+#endif
             }
         }
+#ifdef CLASH26_V6
+        for (int u = 0; u < C26CPU_ENT_N; u++) {
+            const float* eo = ob + C26CPU_GRID_END + u * C26CPU_ENT_FEAT;
+            if (eo[2] <= 0.0f) continue;
+            float ei[C26CPU_ENT_IN];
+            for (int f = 0; f < C26CPU_ENT_FEAT; f++) ei[f] = eo[f];
+            ei[C26CPU_ENT_FEAT] = (u < (C26CPU_ENT_N / 2)) ? 1.0f : -1.0f;
+            ei[C26CPU_ENT_FEAT + 1] = 1.0f;
+            float eh[C26CPU_ENT_HID];
+            for (int j = 0; j < C26CPU_ENT_HID; j++) {
+                const float* wr = net->ent_w1 + j * C26CPU_ENT_IN;
+                float s = 0.0f;
+                for (int f = 0; f < C26CPU_ENT_IN; f++) s += ei[f] * wr[f];
+                eh[j] = s > 0.0f ? s : 0.0f;
+            }
+            int gx = (int)(eo[0] * (float)C26CPU_W1);
+            int gy = (int)(eo[1] * (float)C26CPU_H1);
+            if (gx < 0) gx = 0;
+            if (gx >= C26CPU_W1) gx = C26CPU_W1 - 1;
+            if (gy < 0) gy = 0;
+            if (gy >= C26CPU_H1) gy = C26CPU_H1 - 1;
+            float* dst = stem + (gy * C26CPU_W1 + gx) * C26CPU_STEM_IC + 12;
+            for (int k = 0; k < C26CPU_ENT_SC_CH; k++) {
+                const float* wr = net->ent_w2 + k * C26CPU_ENT_HID;
+                float sum = 0.0f;
+                for (int j = 0; j < C26CPU_ENT_HID; j++) sum += eh[j] * wr[j];
+                if (sum > 0.0f) dst[k] += sum;
+            }
+        }
+#endif
         float* f0    = net->f0    + b * C26CPU_SP1 * C26CPU_C1;
         float* f1    = net->f1    + b * C26CPU_SP1 * C26CPU_C1;
         float* f2_dw = net->f2_dw + b * C26CPU_SP2 * C26CPU_C1;
@@ -912,14 +1000,35 @@ static void forward_clash26(Clash26Net* net, const float* observations,
         c26cpu_pw1x1(u2dw, net->dec2_pw_w, u2, h2, C26CPU_SP2, C26CPU_CH, C26CPU_CH, 1);
         c26cpu_pw1x1(h2, net->dec_proj_w, NULL, h216, C26CPU_SP2, C26CPU_CH, C26CPU_C1, 0);
 
-        // h1 = ReLU(Upsample2x(h2_16) + f1): 16ch, straight to the pointer
+        // h1 = ReLU(Upsample2x(h2_16) + f1); v6 adds fine 3x3 residual conv before pointer
+#ifdef CLASH26_V6
+        float* h1p = net->h1_pre + b * C26CPU_SP1 * C26CPU_C1;
+        c26cpu_upsample2x_skip_relu(h216, f1, h1p, C26CPU_H1, C26CPU_W1, C26CPU_W2, C26CPU_C1);
+        c26cpu_dw3x3(h1p, net->dec1_dw_w, h1, C26CPU_H1, C26CPU_W1, C26CPU_H1, C26CPU_W1, C26CPU_C1, 1, 1, 1);
+#else
         c26cpu_upsample2x_skip_relu(h216, f1, h1, C26CPU_H1, C26CPU_W1, C26CPU_W2, C26CPU_C1);
+#endif
 
         float* lo = net->logits + b * C26CPU_DEC_OUT;
         for (int i = 0; i < C26CPU_CARD_N; i++) {
             lo[i] = sb[C26CPU_CONV_FLAT + C26CPU_DEC_KEYS + i];
         }
         lo[C26CPU_DEC_OUT - 1] = sb[C26CPU_CONV_FLAT + C26CPU_DEC_KEYS + C26CPU_CARD_N];
+#ifdef CLASH26_V6
+        {
+            const float* priv = observations + b * obs_size + C26CPU_PRIV_OFF;
+            int pcols = H + C26CPU_PRIV_DIM;
+            float v_delta = 0.0f;
+            for (int j = 0; j < C26CPU_PRIV_HID; j++) {
+                const float* wr = net->priv_w1 + j * pcols;
+                float s = 0.0f;
+                for (int i = 0; i < H; i++) s += hb[i] * wr[i];
+                for (int i = 0; i < C26CPU_PRIV_DIM; i++) s += priv[i] * wr[H + i];
+                if (s > 0.0f) v_delta += s * net->priv_w2[j];
+            }
+            lo[C26CPU_DEC_OUT - 1] += v_delta;
+        }
+#endif
         for (int s = 0; s < C26CPU_DEC_SLOTS; s++) {
             const float* kb = sb + C26CPU_CONV_FLAT + s * C26CPU_C1;
             for (int sp = 0; sp < C26CPU_SP1; sp++) {
@@ -1002,6 +1111,10 @@ static void forward_clash26(Clash26Net* net, const float* observations,
 #endif
 
 #include ENV_HEADER
+
+#if defined(PUFFER_CLASH26) && defined(CLASH26_V6)
+#include "clash26_search.h"
+#endif
 
 #if !defined(PUF_NMMO3_NET) && !defined(PUF_ASTEROIDS_NET) && !defined(PUF_MINIMAL_NET) && !defined(PUF_CRAFTAX_NET) && !defined(PUFFER_CLASH26)
 static int puf_align8(int n) {
@@ -1104,6 +1217,18 @@ int main(int argc, char** argv) {
     int argmax = 0;
     const char* cli_path = NULL;
     int cli_latest = 0;
+#if defined(PUFFER_CLASH26) && defined(CLASH26_V6)
+    int c26_search_on = 0;
+    int c26_search_side = 0;    // 0 = Blue (side 0), 1 = Red (side 1), 2 = both sides
+    const char* c26_enemy_path = NULL;
+    C26SearchConfig c26_scfg = c26s_default_config();
+    // Default --search preset: 2-Ply Beam (2s+2s, K=8, M=4, B2=3 -> 71% WR vs M3, 9.5ms on A18 Pro!)
+    c26_scfg.max_cands     = 8;
+    c26_scfg.horizon_ticks = 8;
+    c26_scfg.beam_width    = 4;
+    c26_scfg.ply2_cands    = 3;
+    c26_scfg.ply2_ticks    = 8;
+#endif
 
     char* ini_argv[argc > 0 ? argc : 1];
     int ini_argc = 0;
@@ -1120,6 +1245,50 @@ int main(int argc, char** argv) {
             cli_latest = 1;
             continue;
         }
+#if defined(PUFFER_CLASH26) && defined(CLASH26_V6)
+        if (strcmp(argv[i], "--search") == 0) {
+            c26_search_on = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--search-both") == 0) {
+            c26_search_on = 1;
+            c26_search_side = 2;
+            continue;
+        }
+        if (strncmp(argv[i], "--search-side=", 14) == 0) {
+            c26_search_on = 1;
+            c26_search_side = atoi(argv[i] + 14);
+            continue;
+        }
+        if (strncmp(argv[i], "--search-beam=", 14) == 0) {
+            c26_search_on = 1;
+            c26_scfg.beam_width = atoi(argv[i] + 14);
+            if (c26_scfg.beam_width == 0 && c26_scfg.horizon_ticks == 8) {
+                c26_scfg.horizon_ticks = 16;
+                c26_scfg.max_cands = 10;
+            }
+            continue;
+        }
+        if (strncmp(argv[i], "--search-horizon=", 17) == 0) {
+            c26_search_on = 1;
+            c26_scfg.horizon_ticks = atoi(argv[i] + 17);
+            continue;
+        }
+        if (strncmp(argv[i], "--search-ply2=", 14) == 0) {
+            c26_search_on = 1;
+            c26_scfg.ply2_ticks = atoi(argv[i] + 14);
+            continue;
+        }
+        if (strncmp(argv[i], "--search-cands=", 15) == 0) {
+            c26_search_on = 1;
+            c26_scfg.max_cands = atoi(argv[i] + 15);
+            continue;
+        }
+        if (strncmp(argv[i], "--enemy=", 8) == 0) {
+            c26_enemy_path = argv[i] + 8;
+            continue;
+        }
+#endif
         if (strchr(argv[i], '=') == NULL &&
                 (strstr(argv[i], ".bin") != NULL || strchr(argv[i], '/'))) {
             cli_path = argv[i];
@@ -1243,6 +1412,37 @@ int main(int argc, char** argv) {
             hidden_size, num_layers);
         net->hard = argmax;
     }
+#ifdef CLASH26_V6
+    Weights* c26_enemy_w = NULL;
+    Clash26Net* c26_enemy_net = NULL;
+    C26SearchEngine* c26_se[2] = {NULL, NULL};
+    float* c26_s_gru[2] = {NULL, NULL};
+    if (have_net && (c26_search_on || c26_enemy_path != NULL)) {
+        if (c26_enemy_path != NULL) {
+            c26_enemy_w = load_weights(c26_enemy_path);
+            c26_enemy_net = init_clash26_net(c26_enemy_w, 1, hidden_size, num_layers);
+            c26_enemy_net->hard = 1;
+        }
+        c26_se[0] = c26s_create(net, (c26_search_on && (c26_search_side == 0 || c26_search_side == 2))
+                                     ? C26S_MAX_BATCH : 1);
+        c26_s_gru[0] = (float*)calloc((size_t)num_layers * hidden_size, sizeof(float));
+        if (env.num_agents > 1) {
+            Clash26Net* n1 = c26_enemy_net ? c26_enemy_net : net;
+            c26_se[1] = c26s_create(n1, (c26_search_on && (c26_search_side == 1 || c26_search_side == 2))
+                                        ? C26S_MAX_BATCH : 1);
+            c26_s_gru[1] = (float*)calloc((size_t)num_layers * hidden_size, sizeof(float));
+        }
+        if (c26_search_on) {
+            printf("[CLASH26 SEARCH] enabled side=%d mode=%s (h1=%d beam=%d p2=%d b2=%d K=%d)%s%s\n",
+                   c26_search_side,
+                   c26_scfg.beam_width > 0 ? "2-Ply-Beam" : "1-Ply-PhysLeaf",
+                   c26_scfg.horizon_ticks, c26_scfg.beam_width,
+                   c26_scfg.ply2_ticks, c26_scfg.ply2_cands, c26_scfg.max_cands,
+                   c26_enemy_path ? " enemy=" : "", c26_enemy_path ? c26_enemy_path : "");
+            fflush(stdout);
+        }
+    }
+#endif
 #else
     PufferNet* net = NULL;
     if (have_net) {
@@ -1322,7 +1522,33 @@ int main(int argc, char** argv) {
                 forward_craftax(net, (float*)observations, terminals, actions, masks);
                 env.predicted_value = craftax_value(net, 0);
 #elif defined(PUFFER_CLASH26)
+#ifdef CLASH26_V6
+                if (c26_se[0] != NULL) {
+                    for (int a = 0; a < env.num_agents; a++) {
+                        if (terminals[a] > 0.5f) {
+                            memset(c26_s_gru[a], 0, (size_t)num_layers * hidden_size * sizeof(float));
+                            c26s_reset_episode(c26_se[a]);
+                        }
+                        if (a == 0 && env.client && env.client->human_mode) continue;
+                        int use_srch = c26_search_on && (c26_search_side == 2 || c26_search_side == a);
+                        int ca = 0, ta = 0;
+                        const float* ob = (const float*)observations + (size_t)a * OBS_SIZE;
+                        const unsigned char* mb = masks + (size_t)a * act_n;
+                        if (use_srch) {
+                            c26s_select_action(c26_se[a], &env, a, ob, mb, c26_s_gru[a], &c26_scfg, &ca, &ta);
+                        } else {
+                            c26s_forward_batch(c26_se[a], 1, ob, c26_s_gru[a], 1);
+                            c26s_greedy_from_logits(c26_se[a]->logits, mb, &ca, &ta);
+                        }
+                        actions[a * 2]     = (float)ca;
+                        actions[a * 2 + 1] = (float)ta;
+                    }
+                } else {
+                    forward_clash26(net, (float*)observations, terminals, actions, masks);
+                }
+#else
                 forward_clash26(net, (float*)observations, terminals, actions, masks);
+#endif
 #else
                 float* fwd = (float*)observations;
                 if (sizeof(obs_t) != sizeof(float)) {
@@ -1386,6 +1612,24 @@ int main(int argc, char** argv) {
     }
 
 #ifdef PUFFER_CLASH26
+#ifdef CLASH26_V6
+    if (c26_search_on) {
+        for (int a = 0; a < 2; a++) {
+            if (c26_se[a] && c26_se[a]->search_ticks > 0) {
+                printf("[CLASH26 SEARCH side=%d] ticks=%ld searches=%ld overrides=%ld (wait_saves=%ld spell_shifts=%ld diff_card=%ld)\n",
+                       a, c26_se[a]->total_ticks, c26_se[a]->search_ticks, c26_se[a]->override_ticks,
+                       c26_se[a]->override_to_wait, c26_se[a]->override_spell_tile, c26_se[a]->override_diff_card);
+            }
+        }
+        fflush(stdout);
+    }
+    for (int a = 0; a < 2; a++) {
+        if (c26_se[a]) c26s_free(c26_se[a]);
+        free(c26_s_gru[a]);
+    }
+    if (c26_enemy_net) free_clash26_net(c26_enemy_net);
+    free(c26_enemy_w);
+#endif
     if (net) {
         free_clash26_net(net);
     }

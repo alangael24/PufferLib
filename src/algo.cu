@@ -1319,7 +1319,7 @@ struct PPOKernelArgs {
     const int* act_sizes;
     const precision_t* action_mask; // (N, T, A_total); always present
     int num_atns;
-    float clip_coef, vf_clip_coef, vf_coef;
+    float clip_coef, dual_clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
     int T_seq, A_total, fused_cols, N;
     bool is_continuous;
@@ -1585,6 +1585,15 @@ __global__ void ppo_loss_compute(
         if (pg_loss2 > pg_loss1 && (ratio <= clip_lo || ratio >= clip_hi)) {
             d_ratio = 0.0f;
         }
+        // Dual-Clip PPO (Ye et al., Honor of Kings, AAAI 2020): cap negative-advantage
+        // loss at c * (-adv) when ratio >> 1 so rare tactical plays are not catastrophically nuked.
+        if (a.dual_clip_coef > 1.0f && adv_for_pg < 0.0f) {
+            float pg_dual = a.dual_clip_coef * wa;
+            if (pg_dual < pg_loss) {
+                pg_loss = pg_dual;
+                d_ratio = 0.0f;
+            }
+        }
         float d_new_logp = d_ratio * ratio;
         float total_entropy = 0.0f;
 
@@ -1704,7 +1713,7 @@ void ppo_loss_fwd_bwd(
         int* act_sizes, float* losses_acc,
         float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
         PPOBufs& bufs, bool is_continuous,
-        cudaStream_t stream) {
+        cudaStream_t stream, float dual_clip_coef = 0.0f) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
     int A_total = (int)bufs.grad_logits.shape[2];
     int total = N * T;
@@ -1729,7 +1738,8 @@ void ppo_loss_fwd_bwd(
         .act_sizes = act_sizes,
         .action_mask = graph.mb_action_mask.data,
         .num_atns = NUM_ATNS,
-        .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
+        .clip_coef = clip_coef, .dual_clip_coef = dual_clip_coef,
+        .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
         .T_seq = T, .A_total = A_total, .fused_cols = fused_cols, .N = N,

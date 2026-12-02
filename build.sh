@@ -200,6 +200,10 @@ elif [ "$ENV" = "nethack" ]; then
                     -Xlinker -rpath -Xlinker "$NETHACK_LIB_DIR" -ldl)
 elif [ -d "ocean/$ENV" ]; then
     SRC_DIR="ocean/$ENV"
+    if [ "$ENV" = "clash26" ] && [ "$PLATFORM" != "Linux" ] && [ "$MODE" = "cpu" ]; then
+        EXTRA_CFLAGS+=(-DC26_USE_ACCELERATE)
+        EXTRA_LDFLAGS+=(-framework Accelerate)
+    fi
 else
     echo "Error: environment '$ENV' not found" && exit 1
 fi
